@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { initDatabase, getDbPool } from './server/db';
 import type { RowDataPacket } from 'mysql2';
-import { createAuthRouter } from './server/auth';
+import { createAuthRouter, getSessionUser } from './server/auth';
 import { createFirestoreRouter } from './server/firestoreApi';
 import { createStorageRouter, getUploadsRootDir } from './server/storageApi';
 import { createPpdbRouter } from './server/ppdbApi';
@@ -29,6 +29,13 @@ import {
   getPermendagri83Catalog,
 } from './src/domains/legal/permendagri83Numbering';
 import { buildPublicStaffDirectory } from './src/domains/website/publicStaffDirectoryUtils';
+import {
+  TUTOR_AI_DAILY_LIMIT,
+  buildCompactRoleKnowledgeForAi,
+  checkTutorDailyQuota,
+  recordTutorDailyQuotaUse,
+  type TutorQuotaBucket,
+} from './src/domains/help/tutorAiUtils';
 
 async function startServer() {
   const app = express();
@@ -546,6 +553,172 @@ Format output HARUS JSON murni (tanpa markdown codefence):
       return res.status(500).json({
         success: false,
         error: 'Terjadi kesalahan sistem saat membaca surat masuk.',
+      });
+    }
+  });
+
+  // In-memory daily quota map for Lapis-3 AI Tutor (0 MySQL writes, protects school BYOK quota)
+  const tutorAiQuotaBuckets = new Map<string, TutorQuotaBucket>();
+
+  // Lapis-3 Contextual App Tutor (BYOK, role-scoped compact prompt, daily per-user quota)
+  app.post('/api/ai/tutor/ask', async (req, res) => {
+    try {
+      const session = getSessionUser(req);
+      if (!session?.uid) {
+        return res.status(401).json({
+          success: false,
+          error: 'Silakan login terlebih dahulu untuk menggunakan Asisten AI Panduan.',
+        });
+      }
+
+      const { tenantId, activeRole, activeTab, question, history } = req.body || {};
+      const cleanQuestion = String(question || '').trim().slice(0, 400);
+      if (!cleanQuestion) {
+        return res.status(400).json({
+          success: false,
+          error: 'Tuliskan pertanyaan Anda tentang cara penggunaan aplikasi EduOS.',
+        });
+      }
+
+      const validTutorRoles = new Set([
+        'admin',
+        'tu',
+        'curriculum',
+        'teacher',
+        'bendahara',
+        'student',
+        'super_admin',
+        'exam_committee',
+        'admission_staff',
+        'parent',
+      ]);
+      const rawRole = String(activeRole || 'teacher').trim();
+      const safeRole = validTutorRoles.has(rawRole) ? rawRole : 'teacher';
+      const safeTab = String(activeTab || '').trim().slice(0, 60);
+      const safeTenantId = String(tenantId || 'default').trim();
+      const quotaKey = `${session.uid}:${safeTenantId}`;
+      const quotaCheck = checkTutorDailyQuota(tutorAiQuotaBuckets, quotaKey, TUTOR_AI_DAILY_LIMIT);
+
+      if (!quotaCheck.allowed) {
+        return res.status(429).json({
+          success: false,
+          code: 'TUTOR_DAILY_LIMIT_REACHED',
+          remainingToday: 0,
+          dailyLimit: quotaCheck.dailyLimit,
+          error: `Kuota hemat Tanya AI Anda (${quotaCheck.dailyLimit} pertanyaan/hari) sudah habis agar kuota AI sekolah tetap aman untuk RPP, CBT, dan Surat Masuk. Silakan gunakan tab "Panduan & Tur" (tanpa batas & 0 kuota) atau coba lagi besok pukul 00.00 WIB.`,
+        });
+      }
+
+      const roleKnowledge = buildCompactRoleKnowledgeForAi(safeRole, safeTab);
+      const recentTurns: string[] = Array.isArray(history)
+        ? history
+            .slice(-3)
+            .map((h: any) => {
+              const who = h?.sender === 'assistant' ? 'Asisten' : 'Pengguna';
+              const txt = String(h?.text || '').trim().slice(0, 260);
+              return txt ? `${who}: ${txt}` : '';
+            })
+            .filter(Boolean)
+        : [];
+
+      const historyBlock =
+        recentTurns.length > 0
+          ? `\nRiwayat singkat terakhir:\n${recentTurns.join('\n')}\n`
+          : '';
+
+      const prompt = `Kamu adalah Asisten Panduan Resmi EduOS (Portal Sekolah Digital) untuk pengguna berperan "${roleKnowledge.roleLabel}".
+Halaman/tab yang sedang dibuka pengguna: "${safeTab || 'beranda'}".
+
+ATURAN KETAT:
+1. Jawab HANYA berdasarkan PETA MENU PERAN di bawah ini. JANGAN mengarang menu, tombol, atau fitur yang tidak tertulis.
+2. Jawab dalam bahasa Indonesia yang ramah, ringkas, praktis (maksimal 5–6 kalimat atau poin langkah bernomor).
+3. JANGAN menyebut menu milik peran lain yang tidak ada di daftar. Jika pengguna menanyakan fitur di luar perannya, jelaskan dengan sopan bahwa fitur tersebut berada di peran terkait.
+4. Pilih "suggestedTabId" (HARUS persis salah satu dari: ${JSON.stringify(roleKnowledge.allowedTabIds)} atau string kosong "") dan "suggestedGuideId" (HARUS persis salah satu dari: ${JSON.stringify(roleKnowledge.allowedGuideIds)} atau string kosong "") yang paling relevan agar pengguna bisa 1-klik langsung ke menunya.
+
+PETA MENU PERAN (${roleKnowledge.roleLabel}):
+${roleKnowledge.contextText}
+${historyBlock}
+Pertanyaan pengguna: "${cleanQuestion}"
+
+Keluarkan HANYA JSON valid dengan format persis:
+{
+  "answer": "Jawaban singkat, jelas, dan langsung ke langkah praktis",
+  "suggestedTabId": "",
+  "suggestedGuideId": ""
+}`;
+
+      const aiRes = await callTenantAI(req, {
+        tenantId: tenantId || undefined,
+        feature: 'app_tutor_assistant',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          temperature: 0.2,
+        },
+        fallbackErrorMessage: 'Asisten AI belum dapat dihubungi saat ini.',
+      });
+
+      if (!aiRes.ok) {
+        return res.status(aiRes.status || 500).json({
+          success: false,
+          code: aiRes.code,
+          remainingToday: quotaCheck.remaining,
+          dailyLimit: quotaCheck.dailyLimit,
+          error: aiRes.error,
+        });
+      }
+
+      let rawText = aiRes.response?.text || '{}';
+      rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+      let answer = '';
+      let suggestedTabId = '';
+      let suggestedGuideId = '';
+
+      try {
+        const parsed = JSON.parse(rawText);
+        answer = String(parsed?.answer || '').trim();
+        const rawTab = String(parsed?.suggestedTabId || '').trim();
+        const rawGuide = String(parsed?.suggestedGuideId || '').trim();
+        if (roleKnowledge.allowedTabIds.includes(rawTab)) {
+          suggestedTabId = rawTab;
+        }
+        if (roleKnowledge.allowedGuideIds.includes(rawGuide)) {
+          suggestedGuideId = rawGuide;
+        }
+      } catch {
+        answer = rawText.slice(0, 1000);
+      }
+
+      if (!answer) {
+        return res.status(500).json({
+          success: false,
+          remainingToday: quotaCheck.remaining,
+          dailyLimit: quotaCheck.dailyLimit,
+          error: 'AI tidak mengembalikan jawaban. Silakan coba ulangi pertanyaan atau cek tab Panduan & Tur.',
+        });
+      }
+
+      const afterQuota = recordTutorDailyQuotaUse(
+        tutorAiQuotaBuckets,
+        quotaKey,
+        TUTOR_AI_DAILY_LIMIT
+      );
+
+      return res.json({
+        success: true,
+        model: aiRes.model,
+        answer,
+        suggestedTabId: suggestedTabId || undefined,
+        suggestedGuideId: suggestedGuideId || undefined,
+        remainingToday: afterQuota.remaining,
+        dailyLimit: afterQuota.dailyLimit,
+      });
+    } catch (error) {
+      console.error('[ai/tutor/ask] Error:', error);
+      return res.status(500).json({
+        success: false,
+        error: 'Terjadi kesalahan saat memproses pertanyaan Asisten AI.',
       });
     }
   });
