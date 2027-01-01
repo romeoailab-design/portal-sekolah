@@ -73,8 +73,19 @@ import LegalDocumentPreviewModal from './LegalDocumentPreviewModal';
 import SchoolLetterheadConfigCard from '../common/SchoolLetterheadConfigCard';
 import SchoolLegalVaultPanel from './SchoolLegalVaultPanel';
 
+export interface SuratTugasPrefillPayload {
+  title: string;
+  legalBasis: string;
+  taskPeriod: string;
+  taskLocation: string;
+  contentText: string;
+  recipientUid?: string;
+}
+
 interface LegalDocumentsConsoleProps {
   mode: 'principal' | 'tu';
+  initialSuratTugasPrefill?: SuratTugasPrefillPayload | null;
+  onPrefillConsumed?: () => void;
 }
 
 interface TeacherOption {
@@ -96,7 +107,11 @@ const PTK_ROLE_LABELS: Record<string, string> = {
   super_admin: 'Admin Sekolah',
 };
 
-export default function LegalDocumentsConsole({ mode }: LegalDocumentsConsoleProps) {
+export default function LegalDocumentsConsole({
+  mode,
+  initialSuratTugasPrefill,
+  onPrefillConsumed,
+}: LegalDocumentsConsoleProps) {
   const { profile } = useAuth();
   const { activeTenant } = useTenant();
   const { activeYear, activeSemester } = usePeriod();
@@ -308,6 +323,24 @@ export default function LegalDocumentsConsole({ mode }: LegalDocumentsConsolePro
     loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId]);
+
+  useEffect(() => {
+    if (!initialSuratTugasPrefill) return;
+    setSubTab('create');
+    setSingleKind('SURAT_TUGAS');
+    setSingleTitle(initialSuratTugasPrefill.title || '');
+    setSingleLegalBasis(initialSuratTugasPrefill.legalBasis || DEFAULT_SURAT_TUGAS_LEGAL_BASIS);
+    setSingleTaskPeriod(initialSuratTugasPrefill.taskPeriod || '');
+    setSingleTaskLocation(initialSuratTugasPrefill.taskLocation || '');
+    setSingleContent(initialSuratTugasPrefill.contentText || '');
+    if (initialSuratTugasPrefill.recipientUid) {
+      setSingleRecipientUid(initialSuratTugasPrefill.recipientUid);
+    }
+    setSingleIncludeWorkloadTable(false);
+    showNotice('Data Surat Tugas otomatis diisi dari Surat Masuk & Disposisi KS. Lengkapi penerima lalu pratinjau draf A4.');
+    onPrefillConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSuratTugasPrefill]);
 
   const pendingSignDocs = useMemo(
     () => docs.filter((d) => d.status === 'PENDING_SIGN' || d.status === 'DRAFT'),

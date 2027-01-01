@@ -6,6 +6,7 @@ import RiwayatPembayaranPanel from './RiwayatPembayaranPanel';
 import LaporanTunggakanPanel from './LaporanTunggakanPanel';
 import FinancePeriodPanel from './FinancePeriodPanel';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
+import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
 
 export default function BendaharaDashboard() {
   const [activeTab, setActiveTab] = useState<'persetujuan' | 'riwayat' | 'master' | 'laporan' | 'period'>('persetujuan');
@@ -39,6 +40,8 @@ export default function BendaharaDashboard() {
         onNavigateTab={(tab) => setActiveTab(tab as any)}
         supportedTabs={['persetujuan', 'riwayat', 'master', 'laporan', 'period']}
       />
+
+      <IncomingDispositionInboxWidget />
 
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
         <div className="flex border-b border-gray-100 overflow-x-auto hide-scrollbar">

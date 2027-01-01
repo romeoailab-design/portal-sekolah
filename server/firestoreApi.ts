@@ -12,6 +12,7 @@ import {
   normalizeRoleList,
   validatePrincipalRoleMutation,
 } from '../src/foundation/security/executiveRbac';
+import { canUserViewIncomingLetter } from '../src/domains/legal/incomingLetterUtils';
 
 // Collections that unauthenticated visitors may read (public website, PPDB landing, domain lookup)
 const PUBLIC_READ_COLLECTIONS = new Set([
@@ -946,6 +947,80 @@ async function enforceCollectionWriteRBAC(
     return { allowed: true };
   }
 
+  // 2d-bis. Incoming Letters & Digital Dispositions Governance (`incoming_letters`)
+  // - Create: TU, Kepala Sekolah, Admin Sekolah, or Platform Staff
+  // - Set/modify `disposition` or delete disposed letters: Kepala Sekolah (or Platform Staff) ONLY
+  // - Assigned recipients (`disposedToUids.includes(uid)`): may update ONLY their own follow-up progress
+  if (collectionPath === 'incoming_letters') {
+    if (eff.isPrincipalOrPlatform) {
+      return { allowed: true };
+    }
+    const isTuOrSchoolAdmin = eff.roles.has('tu') || eff.isSchoolAdmin;
+    if (action === 'create') {
+      if (isTuOrSchoolAdmin) return { allowed: true };
+      return {
+        allowed: false,
+        status: 403,
+        error: 'Akses ditolak (RBAC): Hanya Tata Usaha (TU) atau Kepala Sekolah yang dapat mencatat surat masuk.',
+      };
+    }
+
+    const patch = incomingData || {};
+    const dispositionChanged =
+      patch.disposition !== undefined &&
+      JSON.stringify(patch.disposition ?? null) !== JSON.stringify(existingObj?.disposition ?? null);
+    const disposedToChanged =
+      patch.disposedToUids !== undefined &&
+      JSON.stringify(patch.disposedToUids ?? []) !== JSON.stringify(existingObj?.disposedToUids ?? []);
+
+    if (dispositionChanged || disposedToChanged) {
+      return {
+        allowed: false,
+        status: 403,
+        error: 'Akses ditolak (Pemisahan Wewenang): Hanya Kepala Sekolah yang berwenang menerbitkan atau mengubah Disposisi.',
+      };
+    }
+
+    if (action === 'delete') {
+      if (isTuOrSchoolAdmin && existingObj?.status === 'MENUNGGU_DISPOSISI') {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        status: 403,
+        error: 'Akses ditolak (RBAC): Surat masuk yang sudah didisposisi hanya dapat dikelola Kepala Sekolah.',
+      };
+    }
+
+    const existingRecipients = Array.isArray(existingObj?.disposedToUids)
+      ? existingObj.disposedToUids.map(String)
+      : [];
+    const isAssignedRecipient = existingRecipients.includes(user.uid);
+    if (isAssignedRecipient) {
+      // Recipient may update follow-ups & progress status cleanly
+      const allowedStatus = new Set(['TERDISPOSISI', 'DIPROSES', 'SELESAI']);
+      const nextSt = String(patch.status ?? existingObj?.status ?? '');
+      if (nextSt && !allowedStatus.has(nextSt)) {
+        return {
+          allowed: false,
+          status: 403,
+          error: 'Akses ditolak (RBAC): Penerima disposisi hanya dapat memperbarui progres tindak lanjut.',
+        };
+      }
+      return { allowed: true };
+    }
+
+    if (isTuOrSchoolAdmin && existingObj?.status === 'MENUNGGU_DISPOSISI') {
+      return { allowed: true };
+    }
+
+    return {
+      allowed: false,
+      status: 403,
+      error: 'Akses ditolak (RBAC): Anda tidak memiliki izin mengubah surat masuk ini.',
+    };
+  }
+
   // 2d. Student ID Card Template Governance (student_card_templates)
   // Strictly TU, Kepala Sekolah, Admin Sekolah, or Platform Staff may edit/delete.
   if (collectionPath === 'student_card_templates') {
@@ -1398,6 +1473,21 @@ export function createFirestoreRouter(): Router {
         }
       }
 
+      if (collectionPath === 'incoming_letters' && user) {
+        const eff = await getUserEffectiveRoles(pool, user);
+        const canRead = canUserViewIncomingLetter(finalData, {
+          uid: user.uid,
+          isPrincipalOrPlatform: eff.isPrincipalOrPlatform,
+          isTuOrSchoolAdmin: eff.roles.has('tu') || eff.isSchoolAdmin,
+        });
+        if (!canRead) {
+          return res.status(403).json({
+            success: false,
+            error: 'Akses ditolak (Kerahasiaan Surat Masuk): Hanya Kepala Sekolah, TU berwenang, atau penerima disposisi yang dapat membuka surat ini.',
+          });
+        }
+      }
+
       if (collectionPath === 'lesson_reflections' && user) {
         const eff = await getUserEffectiveRoles(pool, user);
         const isOwnStudentDoc = String(finalData?.studentId || '') === user.uid;
@@ -1518,6 +1608,17 @@ export function createFirestoreRouter(): Router {
               String(d.data?.createdBy || '') === user.uid
           );
         }
+      }
+
+      // Apply strict confidentiality & disposition recipient scoping on incoming_letters
+      if (collectionPath === 'incoming_letters' && user) {
+        const eff = await getUserEffectiveRoles(pool, user);
+        const actorScope = {
+          uid: user.uid,
+          isPrincipalOrPlatform: eff.isPrincipalOrPlatform,
+          isTuOrSchoolAdmin: eff.roles.has('tu') || eff.isSchoolAdmin,
+        };
+        docs = docs.filter((d) => canUserViewIncomingLetter(d.data, actorScope));
       }
 
       // Apply strict anonymity & privacy scoping on lesson_reflections BEFORE where filters

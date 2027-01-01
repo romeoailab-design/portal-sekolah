@@ -22,6 +22,7 @@ import TeacherLegalDocsPanel from './TeacherLegalDocsPanel';
 import TeacherStudentEngagementPanel from '../../components/teacher/TeacherStudentEngagementPanel';
 import TeacherPersonalAiButton from '../../components/teacher/TeacherPersonalAiModal';
 import TeacherSelfPerformanceCard from '../../components/teacher/TeacherSelfPerformanceCard';
+import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
 import { exportToCSV } from '../../lib/exportUtils';
 import {
   groupConsecutiveScheduleSessions,
@@ -159,6 +160,8 @@ export default function TeacherDashboard() {
       <TeacherTodaySummary profile={profile} frozen={frozen} onNavigateTab={setActiveTab} />
 
       <TeacherSelfPerformanceCard tenantId={activeTenant?.id} onNavigateTab={setActiveTab} />
+
+      <IncomingDispositionInboxWidget />
 
       <div className="bg-white rounded-2xl shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-neutral-900/[0.08] overflow-hidden">
         <div className="px-4 sm:px-5 py-2.5 bg-neutral-50/80 border-b border-neutral-900/[0.06]">

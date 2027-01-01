@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Users, BookOpen, LayoutDashboard, Megaphone, DollarSign, CheckCircle2, Trash2, ShieldCheck, AlertTriangle, ClipboardCheck, CalendarDays, FileDown, Bell } from 'lucide-react';
+import { Users, BookOpen, LayoutDashboard, Megaphone, DollarSign, CheckCircle2, Trash2, ShieldCheck, AlertTriangle, ClipboardCheck, CalendarDays, FileDown, Bell, Inbox } from 'lucide-react';
 import { collection, query, where, getDocs, orderBy, addDoc, deleteDoc, doc } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { useAuth } from '../../contexts/AuthContext';
@@ -17,7 +17,9 @@ import AdmissionAdminPanel from './admission/AdmissionAdminPanel';
 import AdmissionStaffDashboard from './admission/AdmissionStaffDashboard';
 import WebsiteAdminPanel from './website/WebsiteAdminPanel';
 import SupervisorDashboardTab from './supervision/SupervisorDashboardTab';
-import LegalDocumentsConsole from '../../components/legal/LegalDocumentsConsole';
+import LegalDocumentsConsole, { type SuratTugasPrefillPayload } from '../../components/legal/LegalDocumentsConsole';
+import IncomingLettersConsole from '../../components/legal/IncomingLettersConsole';
+import { buildSuratTugasPrefillFromIncoming } from '../../domains/legal/incomingLetterUtils';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
 import PrincipalExecutiveHealthCard from '../../components/academic/PrincipalExecutiveHealthCard';
 import PrincipalTeacherPerformancePanel from '../../components/academic/PrincipalTeacherPerformancePanel';
@@ -61,7 +63,9 @@ export default function AdminDashboard() {
   }, [isPublicDemo, realProfile, profile]);
   const hasModule = (code: string) =>
     !entitlement?.activeModules || entitlement.activeModules.includes(code);
-  const [activeTab, setActiveTab] = useState<'overview' | 'performance' | 'admission' | 'website' | 'supervision' | 'legal'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'performance' | 'incoming' | 'admission' | 'website' | 'supervision' | 'legal'>('overview');
+  const [pendingIncomingCount, setPendingIncomingCount] = useState(0);
+  const [legalPrefill, setLegalPrefill] = useState<SuratTugasPrefillPayload | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [showForm, setShowForm] = useState(false);
   const [newAnnouncement, setNewAnnouncement] = useState('');
@@ -425,6 +429,18 @@ export default function AdminDashboard() {
           </button>
           )}
           <button
+            onClick={() => setActiveTab('incoming')}
+            className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-2 ${activeTab === 'incoming' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
+          >
+            <Inbox className="w-4 h-4" />
+            <span>Surat Masuk &amp; Disposisi</span>
+            {pendingIncomingCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                {pendingIncomingCount}
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => setActiveTab('legal')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-2 ${activeTab === 'legal' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -453,7 +469,7 @@ export default function AdminDashboard() {
       <SetupChecklistWidget
         currentRole="admin"
         onNavigateTab={(tab) => setActiveTab(tab as any)}
-        supportedTabs={['overview', 'performance', 'supervision', 'legal', 'admission', 'website']}
+        supportedTabs={['overview', 'performance', 'incoming', 'supervision', 'legal', 'admission', 'website']}
       />
 
       {activeTab === 'performance' ? (
@@ -462,6 +478,15 @@ export default function AdminDashboard() {
           monthYm={selectedAttendanceMonth}
           onMonthChange={setSelectedAttendanceMonth}
         />
+      ) : activeTab === 'incoming' ? (
+        <IncomingLettersConsole
+          mode="principal"
+          onPendingCountChange={setPendingIncomingCount}
+          onCreateSuratTugas={(letter) => {
+            setLegalPrefill(buildSuratTugasPrefillFromIncoming(letter));
+            setActiveTab('legal');
+          }}
+        />
       ) : activeTab === 'website' ? (
         <WebsiteAdminPanel />
       ) : activeTab === 'admission' ? (
@@ -469,7 +494,11 @@ export default function AdminDashboard() {
       ) : activeTab === 'supervision' ? (
         <SupervisorDashboardTab roleMode="principal" />
       ) : activeTab === 'legal' ? (
-        <LegalDocumentsConsole mode="principal" />
+        <LegalDocumentsConsole
+          mode="principal"
+          initialSuratTugasPrefill={legalPrefill}
+          onPrefillConsumed={() => setLegalPrefill(null)}
+        />
       ) : (
       <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">

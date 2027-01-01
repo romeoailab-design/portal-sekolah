@@ -79,6 +79,7 @@ export const TENANT_ALLOWED_COLLECTIONS = new Set<string>([
   'teacher_documents',
   'teacher_absences',
   'piket_logs',
+  'incoming_letters',
 
   // 5. PPDB / Penerimaan Siswa Baru
   'admission_waves',

@@ -2,13 +2,16 @@ import ParentDataPanel from './ParentDataPanel';
 import StudentCardStudioPanel from './StudentCardStudioPanel';
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
-import { Briefcase, QrCode, ClipboardList, FileText, Plus, FileEdit, Trash2, Mail, Download, Search, Settings, Sparkles, Upload, FileUp, Printer, CreditCard, ShieldCheck, Users, User, CheckCircle2, Layers, X, Eye } from 'lucide-react';
+import { Briefcase, QrCode, ClipboardList, FileText, Plus, FileEdit, Trash2, Mail, Download, Search, Settings, Sparkles, Upload, FileUp, Printer, CreditCard, ShieldCheck, Users, User, CheckCircle2, Layers, X, Eye, Inbox } from 'lucide-react';
 import { useRef } from 'react';
 import { collection, query, getDocs, orderBy, doc, addDoc, updateDoc, serverTimestamp, deleteDoc, where } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { ExamPrintCenter } from '../curriculum/ExamManagementPanel';
 import TuLjkPrintQueuePanel from '../../components/academic/TuLjkPrintQueuePanel';
-import LegalDocumentsConsole from '../../components/legal/LegalDocumentsConsole';
+import LegalDocumentsConsole, { type SuratTugasPrefillPayload } from '../../components/legal/LegalDocumentsConsole';
+import IncomingLettersConsole from '../../components/legal/IncomingLettersConsole';
+import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
+import { buildSuratTugasPrefillFromIncoming } from '../../domains/legal/incomingLetterUtils';
 import OfficialSchoolLetterhead from '../../components/common/OfficialSchoolLetterhead';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
 import { useOnboarding } from '../../contexts/OnboardingContext';
@@ -52,7 +55,8 @@ import { exportToCSV } from '../../lib/exportUtils';
 export default function TUDashboard() {
   const { profile } = useAuth();
   const isSuperAdmin = profile?.role === 'super_admin';
-  const [activeTab, setActiveTab] = useState<'overview' | 'letters' | 'legal' | 'templates' | 'students' | 'student_cards' | 'parents' | 'exam_print'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'incoming' | 'letters' | 'legal' | 'templates' | 'students' | 'student_cards' | 'parents' | 'exam_print'>('overview');
+  const [legalPrefill, setLegalPrefill] = useState<SuratTugasPrefillPayload | null>(null);
   const [examPrintSubTab, setExamPrintSubTab] = useState<'exam_docs' | 'ljk_queue'>('exam_docs');
 
   return (
@@ -113,6 +117,14 @@ export default function TUDashboard() {
             <ShieldCheck className="w-4 h-4" /> Arsip Legal &amp; SK Guru
           </button>
           <button 
+            onClick={() => setActiveTab('incoming')}
+            className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
+              activeTab === 'incoming' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            <Inbox className="w-4 h-4" /> Surat Masuk
+          </button>
+          <button 
             onClick={() => setActiveTab('letters')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'letters' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -142,8 +154,10 @@ export default function TUDashboard() {
       <SetupChecklistWidget
         currentRole="tu"
         onNavigateTab={(tab) => setActiveTab(tab as any)}
-        supportedTabs={['overview', 'students', 'student_cards', 'exam_print', 'legal', 'letters', 'templates', 'parents']}
+        supportedTabs={['overview', 'students', 'student_cards', 'exam_print', 'legal', 'incoming', 'letters', 'templates', 'parents']}
       />
+
+      {activeTab !== 'incoming' && <IncomingDispositionInboxWidget />}
 
       {activeTab === 'overview' && <OverviewPanel />}
       {activeTab === 'students' && <StudentDataPanel />}
@@ -188,7 +202,22 @@ export default function TUDashboard() {
           {examPrintSubTab === 'exam_docs' ? <ExamPrintCenter /> : <TuLjkPrintQueuePanel />}
         </div>
       )}
-      {activeTab === 'legal' && <LegalDocumentsConsole mode="tu" />}
+      {activeTab === 'legal' && (
+        <LegalDocumentsConsole
+          mode="tu"
+          initialSuratTugasPrefill={legalPrefill}
+          onPrefillConsumed={() => setLegalPrefill(null)}
+        />
+      )}
+      {activeTab === 'incoming' && (
+        <IncomingLettersConsole
+          mode="tu"
+          onCreateSuratTugas={(letter) => {
+            setLegalPrefill(buildSuratTugasPrefillFromIncoming(letter));
+            setActiveTab('legal');
+          }}
+        />
+      )}
       {activeTab === 'letters' && <LettersPanel />}
       {activeTab === 'templates' && <TemplatesPanel />}
       {activeTab === 'parents' && <ParentDataPanel />}

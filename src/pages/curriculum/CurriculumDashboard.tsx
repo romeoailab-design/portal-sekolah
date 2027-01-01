@@ -33,6 +33,7 @@ import CurriculumExtracurricularTalentPanel from './CurriculumExtracurricularTal
 import SupervisorDashboardTab from '../admin/supervision/SupervisorDashboardTab';
 import { exportToCSV } from '../../lib/exportUtils';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
+import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
 import { useTenant } from '../../foundation/tenant/TenantContext';
 import {
   CalendarEventType,
@@ -348,6 +349,8 @@ export default function CurriculumDashboard() {
         onNavigateTab={setActiveTab}
         supportedTabs={['waktu', 'master', 'kalender', 'siswa', 'guru', 'beban', 'otomatisasi', 'exam', 'prota_verif', 'ekskul_minat', 'supervisi', 'kb_kurikulum', 'rollover']}
       />
+
+      <IncomingDispositionInboxWidget />
 
       <div className="bg-white rounded-2xl shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-neutral-900/[0.08] overflow-hidden">
         <div className="px-4 sm:px-5 py-2.5 bg-neutral-50/80 border-b border-neutral-900/[0.06]">

@@ -364,6 +364,192 @@ Format output HARUS berupa JSON object murni (tanpa markdown codefence) dengan 5
     }
   });
 
+  // AI Vision Extractor for Incoming Mail (Surat Masuk) + Smart Disposition Suggestion (BYOK)
+  app.post('/api/ai/tu/extract-incoming-letter', async (req, res) => {
+    try {
+      const { imageBase64, mimeType, tenantId, jenjang, schoolName, staffRoster } = req.body || {};
+      if (!imageBase64) {
+        return res.status(400).json({
+          success: false,
+          error: 'Foto / scan / PDF surat masuk wajib disertakan.',
+        });
+      }
+
+      const catalog = getPermendagri83Catalog(jenjang, schoolName);
+      const catalogText = catalog.map((c) => `- ${c.code}: ${c.title} (${c.example})`).join('\n');
+
+      const rosterList: Array<{ uid: string; name: string; roleLabel: string }> = Array.isArray(staffRoster)
+        ? staffRoster
+            .filter((s: any) => s && s.uid && s.name)
+            .slice(0, 60)
+            .map((s: any) => ({
+              uid: String(s.uid),
+              name: String(s.name),
+              roleLabel: String(s.roleLabel || 'PTK'),
+            }))
+        : [];
+      const rosterText =
+        rosterList.length > 0
+          ? rosterList.map((s) => `- uid="${s.uid}" | ${s.name} (${s.roleLabel})`).join('\n')
+          : '(Daftar PTK belum tersedia — kosongkan recommendedUids)';
+
+      const prompt = `Anda adalah asisten Tata Usaha & Sekretaris Kepala Sekolah di Indonesia yang ahli membaca surat dinas masuk (Permendagri No. 83 Tahun 2022).
+Bacalah dokumen/foto surat masuk yang dilampirkan dengan sangat teliti lalu ekstrak seluruh informasinya dan buat rekomendasi disposisi untuk Kepala Sekolah.
+
+Daftar Kode Klasifikasi Arsip Permendagri 83/2022 yang tersedia:
+${catalogText}
+
+Daftar PTK / Pejabat Sekolah yang bisa menerima disposisi:
+${rosterText}
+
+ATURAN KETAT:
+1. Jangan mengarang nomor surat atau tanggal jika tidak terbaca jelas — kosongkan string ("") bila tidak terlihat.
+2. Tanggal HARUS format ISO "YYYY-MM-DD" (atau "" jika tidak tercantum).
+3. "summary" wajib ringkas maksimal 2 kalimat padat dalam Bahasa Indonesia agar Kepala Sekolah langsung memahami inti surat dalam 3 detik.
+4. "urgency" pilih salah satu: "BIASA" | "PENTING" | "SEGERA" | "RAHASIA".
+5. "recommendedUids" HANYA boleh berisi uid yang benar-benar ada di daftar PTK di atas (pilih 1-3 orang paling relevan dengan isi surat, misal surat kurikulum/ujian ke Waka Kurikulum, surat keuangan/BOS ke Bendahara, surat lomba mapel ke guru terkait / Waka, surat umum ke TU).
+6. "recommendedActions" pilih 1-2 kode paling relevan dari: "TINDAK_LANJUTI" | "WAKILI_HADIRI" | "KOORDINASIKAN" | "BUAT_SURAT_TUGAS" | "BUAT_SURAT_BALASAN" | "ARSIPKAN".
+7. "rationale" jelaskan dalam 1 kalimat singkat kenapa penerima & tindakan tersebut disarankan untuk Kepala Sekolah.
+
+Format output HARUS JSON murni (tanpa markdown codefence):
+{
+  "sender": "Nama instansi/pengirim surat",
+  "originalNumber": "Nomor surat asli dari pengirim",
+  "letterDate": "YYYY-MM-DD atau kosong",
+  "subject": "Perihal singkat dan jelas",
+  "summary": "Ringkasan maksimal 2 kalimat inti surat untuk Kepala Sekolah",
+  "urgency": "BIASA",
+  "classificationCode": "Kode Permendagri 83 dari daftar",
+  "deadlineDate": "YYYY-MM-DD tanggal kegiatan/batas waktu atau kosong",
+  "eventLocation": "Lokasi kegiatan jika undangan/rapat atau kosong",
+  "recommendedUids": ["uid_dari_daftar"],
+  "recommendedActions": ["TINDAK_LANJUTI"],
+  "rationale": "Alasan singkat rekomendasi disposisi untuk Kepala Sekolah"
+}`;
+
+      const cleanMime = String(mimeType || 'image/jpeg').trim();
+      const allowedMimes = new Set([
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'application/pdf',
+      ]);
+      const safeMime = allowedMimes.has(cleanMime) ? cleanMime : 'image/jpeg';
+
+      const aiRes = await callTenantAI(req, {
+        tenantId,
+        feature: 'extract_incoming_letter',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  data: String(imageBase64),
+                  mimeType: safeMime,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          temperature: 0.1,
+        },
+        fallbackErrorMessage: 'Gagal menganalisis surat masuk dengan AI.',
+      });
+
+      if (!aiRes.ok) {
+        return res.status(aiRes.status || 500).json({
+          success: false,
+          code: aiRes.code,
+          error: aiRes.error,
+        });
+      }
+
+      let rawText = aiRes.response?.text || '{}';
+      rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+      try {
+        const parsed = JSON.parse(rawText);
+        const validCodes = new Set(catalog.map((c) => c.code));
+        const validUrgencies = new Set(['BIASA', 'PENTING', 'SEGERA', 'RAHASIA']);
+        const validActions = new Set([
+          'TINDAK_LANJUTI',
+          'WAKILI_HADIRI',
+          'KOORDINASIKAN',
+          'BUAT_SURAT_TUGAS',
+          'BUAT_SURAT_BALASAN',
+          'ARSIPKAN',
+        ]);
+        const rosterMap = new Map(rosterList.map((r) => [r.uid, r]));
+
+        const cleanIsoDate = (v: unknown) => {
+          const s = String(v || '').trim();
+          return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
+        };
+
+        const rawCode = String(parsed?.classificationCode || '').trim();
+        const rawUrg = String(parsed?.urgency || 'BIASA').trim().toUpperCase();
+        const recUids: string[] = Array.isArray(parsed?.recommendedUids)
+          ? Array.from(
+              new Set<string>(
+                parsed.recommendedUids
+                  .map((u: any) => String(u || '').trim())
+                  .filter((u: string) => rosterMap.has(u))
+              )
+            ).slice(0, 4)
+          : [];
+        const recNames = recUids.map((uid) => rosterMap.get(uid)?.name || 'PTK');
+        const recActions: string[] = Array.isArray(parsed?.recommendedActions)
+          ? Array.from(
+              new Set<string>(
+                parsed.recommendedActions
+                  .map((a: any) => String(a || '').trim().toUpperCase())
+                  .filter((a: string) => validActions.has(a))
+              )
+            ).slice(0, 3)
+          : ['TINDAK_LANJUTI'];
+
+        return res.json({
+          success: true,
+          model: aiRes.model,
+          data: {
+            sender: String(parsed?.sender || '').trim(),
+            originalNumber: String(parsed?.originalNumber || '').trim(),
+            letterDate: cleanIsoDate(parsed?.letterDate),
+            subject: String(parsed?.subject || '').trim(),
+            summary: String(parsed?.summary || '').trim(),
+            urgency: validUrgencies.has(rawUrg) ? rawUrg : 'BIASA',
+            classificationCode: validCodes.has(rawCode) ? rawCode : catalog[0]?.code || '400.3.8',
+            deadlineDate: cleanIsoDate(parsed?.deadlineDate),
+            eventLocation: String(parsed?.eventLocation || '').trim(),
+            aiSuggestion: {
+              recommendedUids: recUids,
+              recommendedNames: recNames,
+              recommendedActions: recActions.length > 0 ? recActions : ['TINDAK_LANJUTI'],
+              rationale: String(parsed?.rationale || '').trim(),
+            },
+          },
+        });
+      } catch {
+        console.error('[extract-incoming-letter] Failed to parse Gemini output:', rawText);
+        return res.status(500).json({
+          success: false,
+          error: 'Gagal memproses hasil AI untuk surat masuk.',
+        });
+      }
+    } catch (error) {
+      console.error('[extract-incoming-letter] Error:', error);
+      return res.status(500).json({
+        success: false,
+        error: 'Terjadi kesalahan sistem saat membaca surat masuk.',
+      });
+    }
+  });
+
   app.post('/api/send-wa', async (req, res) => {
     try {
       const { target, message, tenantId } = req.body || {};

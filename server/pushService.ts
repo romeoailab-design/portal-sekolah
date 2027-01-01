@@ -338,6 +338,87 @@ export async function handleDocumentWriteNotificationTrigger(params: {
   const { collectionPath, action, finalData, previousData, actorUid } = params;
   const tenantId = String(finalData?.tenantId || previousData?.tenantId || 'default');
 
+  // 0. Surat Masuk & Disposisi Digital (TU -> KS -> Penerima Disposisi -> Selesai)
+  if (collectionPath === 'incoming_letters') {
+    const prevStatus = String(previousData?.status || '').toUpperCase();
+    const nextStatus = String(finalData?.status || '').toUpperCase();
+    const agendaNo = String(finalData?.agendaNumber || 'Surat Masuk');
+    const sender = String(finalData?.sender || 'Instansi Luar');
+    const subject = String(finalData?.subject || 'Surat Masuk');
+    const summary = String(finalData?.summary || '').trim();
+    const urgency = String(finalData?.urgency || 'BIASA').toUpperCase();
+    const isUrgent = urgency === 'SEGERA' || urgency === 'PENTING';
+
+    // 0a. New incoming letter registered by TU -> Notify Kepala Sekolah
+    if ((action === 'create' || !previousData) && nextStatus === 'MENUNGGU_DISPOSISI') {
+      const ksIds = await findTenantUserIdsByRoles(tenantId, ['admin']);
+      await dispatchNotificationsToUsers({
+        tenantId,
+        userIds: ksIds,
+        excludeUserId: actorUid,
+        category: 'incoming_letter',
+        tier: isUrgent ? 'urgent' : 'soft',
+        title: `Surat Masuk Baru (${agendaNo})${urgency !== 'BIASA' ? ` [${urgency}]` : ''}`,
+        body: summary
+          ? `Dari ${sender}: ${subject} — ${summary.slice(0, 120)}`
+          : `Dari ${sender}: ${subject}. Menunggu disposisi Kepala Sekolah.`,
+        deepLink: '/app',
+        data: { eventType: 'incoming_letter_registered', docId: params.docId },
+      });
+      return;
+    }
+
+    // 0b. Principal issued/updated disposition -> Notify all assigned recipients
+    const prevTargets = new Set(
+      Array.isArray(previousData?.disposedToUids) ? previousData.disposedToUids.map(String) : []
+    );
+    const nextTargets = Array.isArray(finalData?.disposedToUids)
+      ? finalData.disposedToUids.map(String).filter(Boolean)
+      : [];
+    const newlyDisposedTargets =
+      prevStatus !== 'TERDISPOSISI' && nextStatus === 'TERDISPOSISI'
+        ? nextTargets
+        : nextTargets.filter((uid) => !prevTargets.has(uid));
+
+    if (newlyDisposedTargets.length > 0) {
+      const ksNote = String(finalData?.disposition?.note || '').trim();
+      const deadline = String(finalData?.disposition?.deadlineDate || finalData?.deadlineDate || '').trim();
+      await dispatchNotificationsToUsers({
+        tenantId,
+        userIds: newlyDisposedTargets,
+        excludeUserId: actorUid,
+        category: 'disposition',
+        tier: isUrgent ? 'urgent' : 'soft',
+        title: `Disposisi Kepala Sekolah: ${subject.slice(0, 60)}`,
+        body:
+          `Surat dari ${sender} (${agendaNo}).` +
+          (ksNote ? ` Catatan KS: ${ksNote.slice(0, 120)}.` : '') +
+          (deadline ? ` Tenggat: ${deadline}.` : ''),
+        deepLink: '/app',
+        data: { eventType: 'incoming_letter_disposed', docId: params.docId },
+      });
+      return;
+    }
+
+    // 0c. All recipients completed follow-up -> Notify KS & TU
+    if (prevStatus !== 'SELESAI' && nextStatus === 'SELESAI') {
+      const ksAndTuIds = await findTenantUserIdsByRoles(tenantId, ['admin', 'tu']);
+      await dispatchNotificationsToUsers({
+        tenantId,
+        userIds: ksAndTuIds,
+        excludeUserId: actorUid,
+        category: 'disposition',
+        tier: 'soft',
+        title: `Disposisi Selesai (${agendaNo})`,
+        body: `Tindak lanjut surat dari ${sender} perihal "${subject}" telah diselesaikan oleh penerima disposisi.`,
+        deepLink: '/app',
+        data: { eventType: 'incoming_letter_completed', docId: params.docId },
+      });
+      return;
+    }
+    return;
+  }
+
   // 1. Prota & Promes workflow (Guru -> Kurikulum, Kurikulum/KS -> Guru)
   if (collectionPath === 'prota_promes') {
     const prevStatus = String(previousData?.status || '').toUpperCase();

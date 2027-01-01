@@ -16,10 +16,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -41,10 +43,12 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -64,6 +68,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var offlineDetailText: TextView
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraPhotoUri: Uri? = null
+    private var pendingCameraPhotoFile: File? = null
+    private var pendingCaptureParams: WebChromeClient.FileChooserParams? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
     private var lastBackPressedAt: Long = 0L
     private var activeSchoolUrl: String = ""
     private var activeSchoolHost: String = ""
@@ -72,6 +80,40 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val webReq = pendingWebPermissionRequest
+            pendingWebPermissionRequest = null
+            if (webReq != null) {
+                if (granted) {
+                    webReq.grant(webReq.resources)
+                } else {
+                    webReq.deny()
+                    Toast.makeText(
+                        this,
+                        "Izin kamera ditolak. Aktifkan izin kamera di Pengaturan HP.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return@registerForActivityResult
+            }
+
+            val captureParams = pendingCaptureParams
+            pendingCaptureParams = null
+            if (filePathCallback == null) return@registerForActivityResult
+
+            if (granted) {
+                launchDirectCameraOrFallback(captureParams)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Izin kamera ditolak — membuka pemilih galeri/berkas sebagai alternatif.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                launchFileChooserWithOptionalCamera(captureParams, includeCameraInChooser = false)
+            }
+        }
 
     private val fcmTokenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -89,21 +131,32 @@ class MainActivity : AppCompatActivity() {
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val callback = filePathCallback
+            val cameraUri = pendingCameraPhotoUri
+            val cameraFile = pendingCameraPhotoFile
             filePathCallback = null
+            pendingCameraPhotoUri = null
+            pendingCameraPhotoFile = null
             if (callback == null) return@registerForActivityResult
 
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                val data = result.data!!
-                val clipData = data.clipData
+            if (result.resultCode == Activity.RESULT_OK) {
+                val data = result.data
+                val clipData = data?.clipData
                 if (clipData != null && clipData.itemCount > 0) {
                     val uris = Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
                     callback.onReceiveValue(uris)
-                } else if (data.data != null) {
+                } else if (data?.data != null) {
                     callback.onReceiveValue(arrayOf(data.data!!))
+                } else if (cameraUri != null && cameraFile != null && cameraFile.exists() && cameraFile.length() > 0L) {
+                    callback.onReceiveValue(arrayOf(cameraUri))
                 } else {
                     callback.onReceiveValue(null)
                 }
             } else {
+                try {
+                    cameraFile?.delete()
+                } catch (_: Exception) {
+                    // ignore temp file cleanup error
+                }
                 callback.onReceiveValue(null)
             }
         }
@@ -443,6 +496,35 @@ class MainActivity : AppCompatActivity() {
                 progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
             }
 
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val originHost = request.origin?.host?.lowercase().orEmpty()
+                val isTrustedOrigin = activeSchoolHost.isNotEmpty() &&
+                    (originHost == activeSchoolHost || originHost.endsWith(".$activeSchoolHost"))
+                if (!isTrustedOrigin) {
+                    request.deny()
+                    return
+                }
+
+                val wantsCamera = request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                if (!wantsCamera) {
+                    request.deny()
+                    return
+                }
+
+                val granted = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    runOnUiThread { request.grant(request.resources) }
+                } else {
+                    pendingWebPermissionRequest?.deny()
+                    pendingWebPermissionRequest = request
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -450,18 +532,39 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
-                return try {
-                    val chooserIntent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }
-                    filePickerLauncher.launch(chooserIntent)
-                    true
-                } catch (_: Exception) {
-                    this@MainActivity.filePathCallback = null
-                    Toast.makeText(this@MainActivity, "Gagal membuka pemilih berkas.", Toast.LENGTH_SHORT).show()
-                    false
+                pendingCameraPhotoUri = null
+                pendingCameraPhotoFile = null
+                pendingCaptureParams = null
+
+                val acceptTypes = fileChooserParams?.acceptTypes.orEmpty()
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() }
+                val acceptsImage = acceptTypes.isEmpty() || acceptTypes.any {
+                    it == "*/*" || it.startsWith("image/") || it in setOf(".jpg", ".jpeg", ".png", ".webp")
                 }
+                val wantsDirectCamera = fileChooserParams?.isCaptureEnabled == true && acceptsImage
+
+                if (wantsDirectCamera) {
+                    val hasCameraPerm = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasCameraPerm) {
+                        return launchDirectCameraOrFallback(fileChooserParams)
+                    }
+                    pendingCaptureParams = fileChooserParams
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    return true
+                }
+
+                val hasCameraPerm = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                return launchFileChooserWithOptionalCamera(
+                    fileChooserParams,
+                    includeCameraInChooser = acceptsImage && hasCameraPerm
+                )
             }
         }
 
@@ -717,6 +820,101 @@ class MainActivity : AppCompatActivity() {
         }
         showWebViewScreen()
         loadWithAppHeaders(url)
+    }
+
+    private fun createCameraCaptureIntent(): Intent? {
+        return try {
+            val captureDir = File(cacheDir, "camera_captures").apply {
+                if (!exists()) mkdirs()
+            }
+            // Purge stale temporary photos older than 24h to keep app cache clean
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            captureDir.listFiles()?.forEach { old ->
+                if (old.isFile && old.lastModified() < cutoff) {
+                    try {
+                        old.delete()
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                }
+            }
+
+            val photoFile = File(captureDir, "eduos_surat_${System.currentTimeMillis()}.jpg")
+            val photoUri = FileProvider.getUriForFile(
+                this,
+                "${BuildConfig.APPLICATION_ID}.fileprovider",
+                photoFile
+            )
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, photoUri)
+                clipData = android.content.ClipData.newRawUri("", photoUri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (intent.resolveActivity(packageManager) == null) {
+                return null
+            }
+            pendingCameraPhotoFile = photoFile
+            pendingCameraPhotoUri = photoUri
+            intent
+        } catch (_: Exception) {
+            pendingCameraPhotoFile = null
+            pendingCameraPhotoUri = null
+            null
+        }
+    }
+
+    private fun launchDirectCameraOrFallback(params: WebChromeClient.FileChooserParams?): Boolean {
+        val cameraIntent = createCameraCaptureIntent()
+        if (cameraIntent != null) {
+            return try {
+                filePickerLauncher.launch(cameraIntent)
+                true
+            } catch (_: Exception) {
+                pendingCameraPhotoFile = null
+                pendingCameraPhotoUri = null
+                launchFileChooserWithOptionalCamera(params, includeCameraInChooser = false)
+            }
+        }
+        return launchFileChooserWithOptionalCamera(params, includeCameraInChooser = false)
+    }
+
+    private fun launchFileChooserWithOptionalCamera(
+        params: WebChromeClient.FileChooserParams?,
+        includeCameraInChooser: Boolean
+    ): Boolean {
+        return try {
+            val baseIntent = try {
+                params?.createIntent()
+            } catch (_: Exception) {
+                null
+            } ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+
+            if (includeCameraInChooser) {
+                val cameraIntent = createCameraCaptureIntent()
+                if (cameraIntent != null) {
+                    val chooser = Intent(Intent.ACTION_CHOOSER).apply {
+                        putExtra(Intent.EXTRA_INTENT, baseIntent)
+                        putExtra(Intent.EXTRA_TITLE, "Ambil Foto atau Pilih Berkas")
+                        putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+                    }
+                    filePickerLauncher.launch(chooser)
+                    return true
+                }
+            }
+
+            filePickerLauncher.launch(baseIntent)
+            true
+        } catch (_: Exception) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+            pendingCameraPhotoFile = null
+            pendingCameraPhotoUri = null
+            Toast.makeText(this, "Gagal membuka kamera atau pemilih berkas.", Toast.LENGTH_SHORT).show()
+            false
+        }
     }
 
     private fun loadWithAppHeaders(url: String) {
