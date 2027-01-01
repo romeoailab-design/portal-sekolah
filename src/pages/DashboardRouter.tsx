@@ -7,6 +7,8 @@ import Layout from '../components/Layout';
 import { PermissionGuard } from '../components/PermissionGuard';
 import { ModuleGuard } from '../components/ModuleGuard';
 import { OnboardingProvider } from '../contexts/OnboardingContext';
+import { TutorProvider } from '../contexts/TutorContext';
+import TutorFloatingLauncher from '../components/help/TutorFloatingLauncher';
 
 const StudentDashboard = React.lazy(() => import('./student/StudentDashboard'));
 const TeacherDashboard = React.lazy(() => import('./teacher/TeacherDashboard'));
@@ -133,15 +135,18 @@ export default function DashboardRouter() {
 
   return (
     <OnboardingProvider>
-      <Layout>
-        <React.Suspense fallback={<DashboardLoadingFallback />}>
-          {!isPublicDemo && <SchoolOnboardingWizard />}
-          <Routes>
-            <Route path="/" element={getDashboardByRole()} />
-            {/* Add more nested routes for specific roles if needed here */}
-          </Routes>
-        </React.Suspense>
-      </Layout>
+      <TutorProvider>
+        <Layout>
+          <React.Suspense fallback={<DashboardLoadingFallback />}>
+            {!isPublicDemo && <SchoolOnboardingWizard />}
+            <Routes>
+              <Route path="/" element={getDashboardByRole()} />
+              {/* Add more nested routes for specific roles if needed here */}
+            </Routes>
+          </React.Suspense>
+          <TutorFloatingLauncher />
+        </Layout>
+      </TutorProvider>
     </OnboardingProvider>
   );
 }

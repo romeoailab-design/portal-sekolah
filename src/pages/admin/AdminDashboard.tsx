@@ -27,6 +27,7 @@ import {
   isExplicitPrincipalOrPlatform,
   normalizeRoleList,
 } from '../../foundation/security/executiveRbac';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 interface AnnouncementItem {
   id: string;
@@ -64,6 +65,7 @@ export default function AdminDashboard() {
   const hasModule = (code: string) =>
     !entitlement?.activeModules || entitlement.activeModules.includes(code);
   const [activeTab, setActiveTab] = useState<'overview' | 'performance' | 'incoming' | 'admission' | 'website' | 'supervision' | 'legal'>('overview');
+  useRegisterTutorTab(activeTab, (tab) => setActiveTab(tab as any));
   const [pendingIncomingCount, setPendingIncomingCount] = useState(0);
   const [legalPrefill, setLegalPrefill] = useState<SuratTugasPrefillPayload | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
@@ -409,12 +411,14 @@ export default function AdminDashboard() {
         </div>
         <div className="flex border-b border-gray-100 bg-white overflow-x-auto">
           <button 
+            data-tour="tour-tab-overview"
             onClick={() => setActiveTab('overview')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${activeTab === 'overview' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
             Overview
           </button>
           <button
+            data-tour="tour-tab-performance"
             onClick={() => setActiveTab('performance')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-1.5 ${activeTab === 'performance' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -422,6 +426,7 @@ export default function AdminDashboard() {
           </button>
           {hasModule('supervision') && (
           <button 
+            data-tour="tour-tab-supervision"
             onClick={() => setActiveTab('supervision')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${activeTab === 'supervision' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -429,6 +434,7 @@ export default function AdminDashboard() {
           </button>
           )}
           <button
+            data-tour="tour-tab-incoming"
             onClick={() => setActiveTab('incoming')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-2 ${activeTab === 'incoming' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -441,6 +447,7 @@ export default function AdminDashboard() {
             )}
           </button>
           <button
+            data-tour="tour-tab-legal"
             onClick={() => setActiveTab('legal')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-2 ${activeTab === 'legal' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -449,6 +456,7 @@ export default function AdminDashboard() {
           </button>
           {hasPermission('admission:read') && hasModule('admission') && (
           <button 
+            data-tour="tour-tab-admission"
             onClick={() => setActiveTab('admission')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${activeTab === 'admission' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >
@@ -457,6 +465,7 @@ export default function AdminDashboard() {
           )}
           {hasModule('website') && (
           <button 
+            data-tour="tour-tab-website"
             onClick={() => setActiveTab('website')}
             className={`px-6 py-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${activeTab === 'website' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
           >

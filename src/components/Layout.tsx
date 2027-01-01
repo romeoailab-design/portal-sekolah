@@ -192,11 +192,14 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   )}
                 </div>
               )}
-              <NotificationBellMenu />
+              <div data-tour="tour-notif-bell" className="inline-flex">
+                <NotificationBellMenu />
+              </div>
               <div className="h-5 w-px bg-neutral-900/[0.08]" aria-hidden="true" />
               {canOpenStaffProfile ? (
                 <button
                   type="button"
+                  data-tour="tour-staff-profile"
                   onClick={() => setIsStaffProfileOpen(true)}
                   className="flex items-center gap-2.5 px-2 py-1 rounded-xl hover:bg-neutral-100/90 transition-colors duration-150 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/30"
                   title="Buka Profil PTK & Rekam Jejak Penugasan"

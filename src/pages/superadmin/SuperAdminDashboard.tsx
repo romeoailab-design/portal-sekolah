@@ -31,6 +31,7 @@ import {
   SchoolArchiveSummary,
   SchoolArchiveDetail,
 } from '../../lib/exportUtils';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 export default function SuperAdminDashboard() {
   const { profile, hasPermission } = useAuth();
@@ -45,6 +46,7 @@ export default function SuperAdminDashboard() {
   const { activeTenant } = useTenant();
   const { isVirtualMode, toggleVirtualMode, isVirtualLoading, loadingProgress, snapshotMeta } = useVirtualMode();
   const [activeTab, setActiveTab] = useState('users');
+  useRegisterTutorTab(activeTab, setActiveTab);
   
   return (
     <div className="max-w-7xl mx-auto space-y-6">
@@ -137,6 +139,7 @@ export default function SuperAdminDashboard() {
             ].map(tab => (
               <button
                 key={tab.id}
+                data-tour={`tour-tab-${tab.id}`}
                 onClick={() => setActiveTab(tab.id)}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs sm:text-[13px] font-medium transition-colors duration-150 whitespace-nowrap border ${
                   activeTab === tab.id

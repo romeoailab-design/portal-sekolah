@@ -34,6 +34,7 @@ import SupervisorDashboardTab from '../admin/supervision/SupervisorDashboardTab'
 import { exportToCSV } from '../../lib/exportUtils';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
 import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 import { useTenant } from '../../foundation/tenant/TenantContext';
 import {
   CalendarEventType,
@@ -80,6 +81,7 @@ export default function CurriculumDashboard() {
   const { isVirtualMode: isTestingMode, vMaster, setVMaster, vUsers, setVUsers, vSchedules, setVSchedules } = useVirtualMode();
 
   const [activeTab, setActiveTab] = useState('waktu');
+  useRegisterTutorTab(activeTab, setActiveTab);
   const [schoolProfile, setSchoolProfile] = useState<{
     schoolName: string;
     principalName: string;
@@ -358,6 +360,7 @@ export default function CurriculumDashboard() {
             {tabs.map((tab) => (
               <button
                 key={tab.id}
+                data-tour={`tour-tab-${tab.id}`}
                 onClick={() => setActiveTab(tab.id)}
                 className={`whitespace-nowrap px-3 py-1.5 rounded-lg border font-medium text-xs sm:text-[13px] flex items-center gap-2 transition-colors duration-150 ${
                   activeTab === tab.id

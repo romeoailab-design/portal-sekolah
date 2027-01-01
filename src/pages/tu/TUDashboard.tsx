@@ -51,11 +51,13 @@ import {
 } from '../../domains/legal/letterMailMergeUtils';
 import { SchoolLetterheadInfo } from '../../domains/legal/legalDocumentTypes';
 import { exportToCSV } from '../../lib/exportUtils';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 export default function TUDashboard() {
   const { profile } = useAuth();
   const isSuperAdmin = profile?.role === 'super_admin';
   const [activeTab, setActiveTab] = useState<'overview' | 'incoming' | 'letters' | 'legal' | 'templates' | 'students' | 'student_cards' | 'parents' | 'exam_print'>('overview');
+  useRegisterTutorTab(activeTab, (tab) => setActiveTab(tab as any));
   const [legalPrefill, setLegalPrefill] = useState<SuratTugasPrefillPayload | null>(null);
   const [examPrintSubTab, setExamPrintSubTab] = useState<'exam_docs' | 'ljk_queue'>('exam_docs');
 
@@ -77,6 +79,7 @@ export default function TUDashboard() {
         </div>
         <div className="flex overflow-x-auto border-b border-gray-100 scrollbar-hide">
           <button 
+            data-tour="tour-tab-overview"
             onClick={() => setActiveTab('overview')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'overview' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -85,6 +88,7 @@ export default function TUDashboard() {
             Dashboard
           </button>
           <button 
+            data-tour="tour-tab-students"
             onClick={() => setActiveTab('students')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'students' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -93,6 +97,7 @@ export default function TUDashboard() {
             Data Siswa &amp; Wali
           </button>
           <button 
+            data-tour="tour-tab-student_cards"
             onClick={() => setActiveTab('student_cards')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'student_cards' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -101,6 +106,7 @@ export default function TUDashboard() {
             <CreditCard className="w-4 h-4" /> Kartu Pelajar
           </button>
           <button 
+            data-tour="tour-tab-exam_print"
             onClick={() => setActiveTab('exam_print')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'exam_print' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -109,6 +115,7 @@ export default function TUDashboard() {
             <Printer className="w-4 h-4" /> Cetak Ujian
           </button>
           <button 
+            data-tour="tour-tab-legal"
             onClick={() => setActiveTab('legal')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'legal' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -117,6 +124,7 @@ export default function TUDashboard() {
             <ShieldCheck className="w-4 h-4" /> Arsip Legal &amp; SK Guru
           </button>
           <button 
+            data-tour="tour-tab-incoming"
             onClick={() => setActiveTab('incoming')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'incoming' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -125,6 +133,7 @@ export default function TUDashboard() {
             <Inbox className="w-4 h-4" /> Surat Masuk
           </button>
           <button 
+            data-tour="tour-tab-letters"
             onClick={() => setActiveTab('letters')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'letters' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -133,6 +142,7 @@ export default function TUDashboard() {
             Surat Keluar
           </button>
           <button 
+            data-tour="tour-tab-templates"
             onClick={() => setActiveTab('templates')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'templates' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -141,6 +151,7 @@ export default function TUDashboard() {
             Template Surat
           </button>
           <button 
+            data-tour="tour-tab-parents"
             onClick={() => setActiveTab('parents')}
             className={`px-6 py-4 text-sm font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-2 ${
               activeTab === 'parents' ? 'border-orange-600 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700'

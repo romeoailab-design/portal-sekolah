@@ -7,9 +7,11 @@ import LaporanTunggakanPanel from './LaporanTunggakanPanel';
 import FinancePeriodPanel from './FinancePeriodPanel';
 import SetupChecklistWidget from '../../components/onboarding/SetupChecklistWidget';
 import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 export default function BendaharaDashboard() {
   const [activeTab, setActiveTab] = useState<'persetujuan' | 'riwayat' | 'master' | 'laporan' | 'period'>('persetujuan');
+  useRegisterTutorTab(activeTab, (tab) => setActiveTab(tab as any));
 
   const tabs = [
     { id: 'persetujuan', label: 'Persetujuan Pembayaran', icon: CheckSquare },
@@ -48,6 +50,7 @@ export default function BendaharaDashboard() {
           {tabs.map(tab => (
             <button
               key={tab.id}
+              data-tour={`tour-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id as any)}
               className={`flex items-center px-6 py-4 text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
                 activeTab === tab.id

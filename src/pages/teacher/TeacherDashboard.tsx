@@ -85,6 +85,7 @@ import StructuredLkpdDocumentModal, {
 import { HybridGeminiBelajarIdModal } from '../../components/academic/HybridGeminiBelajarIdModal';
 import { loadSchoolLetterhead } from '../../domains/legal/legalDocumentService';
 import { SchoolLetterheadInfo } from '../../domains/legal/legalDocumentTypes';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 const CbtQuestionBankStudio = React.lazy(() => import('../../components/cbt/CbtQuestionBankStudio'));
 const StaffProfilePanel = React.lazy(() => import('../../components/shared/StaffProfilePanel'));
@@ -94,6 +95,7 @@ export default function TeacherDashboard() {
   const { activeTenant } = useTenant();
   const { isVirtualMode, vSchedules } = useVirtualMode();
   const [activeTab, setActiveTab] = useState('absensi');
+  useRegisterTutorTab(activeTab, setActiveTab);
   const [frozen, setFrozen] = useState(false);
   const [homeroomClass, setHomeroomClass] = useState<string | null>(null);
 
@@ -169,6 +171,7 @@ export default function TeacherDashboard() {
             {tabs.map((tab) => (
               <button
                 key={tab.id}
+                data-tour={`tour-tab-${tab.id}`}
                 onClick={() => setActiveTab(tab.id)}
                 className={`whitespace-nowrap px-3 py-1.5 rounded-lg border font-medium text-xs sm:text-[13px] flex items-center gap-2 transition-colors duration-150 ${
                   activeTab === tab.id

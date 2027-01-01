@@ -641,7 +641,10 @@ export default function IncomingLettersConsole({
   return (
     <div className="space-y-5">
       {/* Header Banner */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div
+        data-tour="tour-incoming-header"
+        className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+      >
         <div>
           <h3 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
             <Inbox className="w-5 h-5 text-blue-600" />

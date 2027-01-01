@@ -29,11 +29,13 @@ import StudentEngagementHub from '../../components/student/StudentEngagementHub'
 import AccountSecurityCard from '../../components/auth/AccountSecurityCard';
 import PassportPhotoCropperModal from '../../components/shared/PassportPhotoCropperModal';
 import { StudentCardTemplateConfig, createDefaultStudentCardConfig } from '../../lib/studentCardRenderer';
+import { useRegisterTutorTab } from '../../contexts/TutorContext';
 
 export default function StudentDashboard() {
   const { profile, refreshProfile } = useAuth();
   const { activeTenant } = useTenant();
   const [activeTab, setActiveTab] = useState<'dashboard' | 'schedule' | 'lms' | 'engagement' | 'payment' | 'profile'>('dashboard');
+  useRegisterTutorTab(activeTab, (tab) => setActiveTab(tab as any));
   const [showIdCard, setShowIdCard] = useState(false);
   const [cardConfig, setCardConfig] = useState<StudentCardTemplateConfig | null>(null);
   const [liveSemesterPoints, setLiveSemesterPoints] = useState<number | null>(null);
@@ -157,6 +159,7 @@ export default function StudentDashboard() {
             {['dashboard', 'schedule', 'lms', 'engagement', 'payment', 'profile'].map(tab => (
               <button
                 key={tab}
+                data-tour={`tour-tab-${tab}`}
                 onClick={() => setActiveTab(tab as any)}
                 className={`whitespace-nowrap px-3.5 py-1.5 rounded-lg border font-medium text-xs sm:text-[13px] transition-colors duration-150 ${
                   activeTab === tab
