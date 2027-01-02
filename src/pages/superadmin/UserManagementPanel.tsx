@@ -30,6 +30,23 @@ import {
   isExplicitPrincipalOrPlatform,
   normalizeRoleList,
 } from '../../foundation/security/executiveRbac';
+import {
+  compareClassName,
+  comparePersonName,
+  compareTextId,
+  compareTimestamp,
+} from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
+
+type UserSortOption = 'name_asc' | 'name_desc' | 'class_asc' | 'role_asc' | 'newest';
+
+const USER_SORT_OPTIONS: readonly TableSortOption<UserSortOption>[] = [
+  { value: 'name_asc', label: 'Nama A → Z' },
+  { value: 'name_desc', label: 'Nama Z → A' },
+  { value: 'class_asc', label: 'Kelas → Nama' },
+  { value: 'role_asc', label: 'Peran A → Z' },
+  { value: 'newest', label: 'Terbaru' },
+];
 
 interface SchoolRoleMeta {
   key: Exclude<UserRole, null>;
@@ -103,6 +120,7 @@ export default function UserManagementPanel() {
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'graduated' | 'suspended'>('all');
+  const [sortBy, setSortBy] = useState<UserSortOption>('name_asc');
 
   const [selectedUser, setSelectedUser] = useState<(UserProfile & { status?: string }) | null>(null);
   const [isManagingRoles, setIsManagingRoles] = useState(false);
@@ -470,7 +488,7 @@ export default function UserManagementPanel() {
   };
 
   const filteredUsers = useMemo(() => {
-    return users.filter((u) => {
+    const filtered = users.filter((u) => {
       const search = searchTerm.toLowerCase();
       const visibleExtras = getVisibleSchoolAdditionalRoles(u);
       const matchesSearch =
@@ -492,7 +510,26 @@ export default function UserManagementPanel() {
 
       return matchesSearch && matchesRole && matchesStatus;
     });
-  }, [users, searchTerm, roleFilter, statusFilter]);
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'name_desc') {
+        return comparePersonName(a.name || a.email, b.name || b.email, 'desc');
+      }
+      if (sortBy === 'class_asc') {
+        const clsCmp = compareClassName((a as any).className, (b as any).className, 'asc');
+        return clsCmp !== 0 ? clsCmp : comparePersonName(a.name || a.email, b.name || b.email, 'asc');
+      }
+      if (sortBy === 'role_asc') {
+        const roleCmp = compareTextId(getSchoolRoleLabel(a.role), getSchoolRoleLabel(b.role), 'asc');
+        return roleCmp !== 0 ? roleCmp : comparePersonName(a.name || a.email, b.name || b.email, 'asc');
+      }
+      if (sortBy === 'newest') {
+        const tsCmp = compareTimestamp((a as any).createdAt, (b as any).createdAt, 'desc');
+        return tsCmp !== 0 ? tsCmp : comparePersonName(a.name || a.email, b.name || b.email, 'asc');
+      }
+      return comparePersonName(a.name || a.email, b.name || b.email, 'asc');
+    });
+  }, [users, searchTerm, roleFilter, statusFilter, sortBy]);
 
   const paginatedUsers = filteredUsers.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
   const selectedPrimaryMeta = SCHOOL_ROLES_META.find((m) => m.key === draftPrimaryRole);
@@ -578,6 +615,15 @@ export default function UserManagementPanel() {
               <option value="graduated">Lulus (Alumni)</option>
               <option value="suspended">Nonaktif</option>
             </select>
+
+            <TableSortControl
+              value={sortBy}
+              onChange={(next) => {
+                setSortBy(next);
+                setCurrentPage(1);
+              }}
+              options={USER_SORT_OPTIONS}
+            />
 
             <div className="relative flex-1 sm:flex-initial">
               <Search className="w-4 h-4 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />

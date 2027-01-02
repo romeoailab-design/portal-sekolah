@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { compareClassName, comparePersonName, sortClassNames } from '../../lib/sortUtils';
 import {
   Printer,
   Send,
@@ -191,7 +192,7 @@ export default function TeacherLjkStudioPanel() {
     allStudents.forEach((s) => {
       if (s.className) set.add(s.className);
     });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+    return sortClassNames(Array.from(set));
   }, [teacherClasses, allStudents]);
 
   const effectiveSubject = subject;
@@ -205,22 +206,33 @@ export default function TeacherLjkStudioPanel() {
 
   const selectedStudents = useMemo<LjkStudentIdentity[]>(() => {
     if (identityMode !== 'personalized') return [];
-    if (targetScope === 'by_class') {
-      const clsSet = new Set(targetClasses);
-      return allStudents.filter((s) => s.className && clsSet.has(s.className));
-    }
-    const uidSet = new Set(selectedStudentUids);
-    return allStudents.filter((s) => uidSet.has(s.uid));
+    const list =
+      targetScope === 'by_class'
+        ? (() => {
+            const clsSet = new Set(targetClasses);
+            return allStudents.filter((s) => s.className && clsSet.has(s.className));
+          })()
+        : (() => {
+            const uidSet = new Set(selectedStudentUids);
+            return allStudents.filter((s) => uidSet.has(s.uid));
+          })();
+    return [...list].sort(
+      (a, b) => compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc')
+    );
   }, [identityMode, targetScope, targetClasses, selectedStudentUids, allStudents]);
 
   const filteredStudentPicker = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
-    if (!q) return allStudents;
-    return allStudents.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        (s.className || '').toLowerCase().includes(q) ||
-        (s.nisn || '').includes(q)
+    const list = !q
+      ? allStudents
+      : allStudents.filter(
+          (s) =>
+            s.name.toLowerCase().includes(q) ||
+            (s.className || '').toLowerCase().includes(q) ||
+            (s.nisn || '').includes(q)
+        );
+    return [...list].sort(
+      (a, b) => compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc')
     );
   }, [allStudents, studentSearch]);
 

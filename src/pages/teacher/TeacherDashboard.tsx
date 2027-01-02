@@ -25,6 +25,13 @@ import TeacherSelfPerformanceCard from '../../components/teacher/TeacherSelfPerf
 import IncomingDispositionInboxWidget from '../../components/legal/IncomingDispositionInboxWidget';
 import { exportToCSV } from '../../lib/exportUtils';
 import {
+  compareClassName,
+  comparePersonName,
+  compareTextId,
+  sortByPersonName,
+} from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
+import {
   groupConsecutiveScheduleSessions,
   formatSessionOptionLabel,
   isSessionAlreadyLogged,
@@ -413,11 +420,17 @@ function AbsensiPanel({ profile, frozen }: any) {
         const rooms = await getExamRooms();
         const room = rooms.find((r: any) => r.id === schedule.roomId);
         if (room) {
-          setStudents(room.students.map((s: any) => ({
-            ...s,
-            uid: s.uid || s.id,
-            status: 'H',
-          })));
+          setStudents(
+            sortByPersonName(
+              room.students.map((s: any) => ({
+                ...s,
+                uid: s.uid || s.id,
+                status: 'H',
+              })),
+              (s: any) => s.name,
+              'asc'
+            )
+          );
         }
       } catch (e) {
         console.error(e);
@@ -531,7 +544,13 @@ function AbsensiPanel({ profile, frozen }: any) {
     setLoading(true);
     try {
       const res = await (await import('../../domains/teacher/services')).getStudentsByClassResult(className);
-      const data = res.isSuccess ? res.getValue().map((u: any) => ({ ...u, uid: u.id, status: 'H' })) : [];
+      const data = res.isSuccess
+        ? sortByPersonName(
+            res.getValue().map((u: any) => ({ ...u, uid: u.id, status: 'H' })),
+            (u: any) => u.name,
+            'asc'
+          )
+        : [];
       setStudents(data);
     } catch (error) {
       console.error("Error fetching students:", error);
@@ -632,15 +651,28 @@ function AbsensiPanel({ profile, frozen }: any) {
     },
   ] as const;
 
+  const [attendanceSort, setAttendanceSort] = useState<'name_asc' | 'name_desc' | 'nisn_asc'>('name_asc');
+  const attendanceSortOptions: readonly TableSortOption<'name_asc' | 'name_desc' | 'nisn_asc'>[] = [
+    { value: 'name_asc', label: 'Nama A → Z' },
+    { value: 'name_desc', label: 'Nama Z → A' },
+    { value: 'nisn_asc', label: 'NISN' },
+  ];
+
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter((s) => {
-      const name = String(s.name || '').toLowerCase();
-      const nisn = String(s.nisn || s.nis || '').toLowerCase();
-      return name.includes(q) || nisn.includes(q);
+    const list = !q
+      ? students
+      : students.filter((s) => {
+          const name = String(s.name || '').toLowerCase();
+          const nisn = String(s.nisn || s.nis || '').toLowerCase();
+          return name.includes(q) || nisn.includes(q);
+        });
+    return [...list].sort((a, b) => {
+      if (attendanceSort === 'name_desc') return comparePersonName(a.name, b.name, 'desc');
+      if (attendanceSort === 'nisn_asc') return compareTextId(a.nisn || a.nis, b.nisn || b.nis, 'asc');
+      return comparePersonName(a.name, b.name, 'asc');
     });
-  }, [students, studentSearch]);
+  }, [students, studentSearch, attendanceSort]);
 
   const getLoggedRecordForSession = (session: any) => {
     if (!session || session.isExam) return null;
@@ -1352,6 +1384,12 @@ Sistem Administrasi Sekolah 🚀`;
                   className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg outline-none focus:border-blue-500"
                 />
               </div>
+              <TableSortControl
+                compact
+                value={attendanceSort}
+                onChange={setAttendanceSort}
+                options={attendanceSortOptions}
+              />
             </div>
 
             <div className="flex items-center gap-2 self-end sm:self-auto">
@@ -5187,7 +5225,7 @@ function CatatanPanel({ profile, frozen }: { profile: any; frozen?: boolean }) {
             className: u.className || 'Belum Ada Kelas',
             nisn: u.nisn || u.nis || '',
           }))
-          .sort((a, b) => a.className.localeCompare(b.className) || a.name.localeCompare(b.name));
+          .sort((a, b) => compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc'));
 
         setAllStudents(studentsData);
 

@@ -1,3 +1,5 @@
+import { comparePersonName } from '../../lib/sortUtils';
+
 export type PublicStaffCategory = 'pimpinan' | 'guru' | 'staf';
 
 export interface PublicStaffDirectoryItem {
@@ -144,6 +146,6 @@ export function buildPublicStaffDirectory(params: {
 
   return items.sort((a, b) => {
     if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
-    return a.name.localeCompare(b.name, 'id');
+    return comparePersonName(a.name, b.name, 'asc');
   });
 }

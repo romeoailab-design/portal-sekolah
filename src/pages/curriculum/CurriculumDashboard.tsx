@@ -25,6 +25,14 @@ import {
   ScheduleRestAreaItem,
 } from '../../domains/academic/scheduleBatchUtils';
 import { generateSchedule } from '../../lib/scheduleGenerator';
+import {
+  compareClassName,
+  comparePersonName,
+  compareTextId,
+  sortByPersonName,
+  sortClassNames,
+} from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
 import ExamManagementPanel from './ExamManagementPanel';
 import ScheduleRolloverPanel from './ScheduleRolloverPanel';
 import CurriculumKbPanel from './CurriculumKbPanel';
@@ -198,7 +206,7 @@ export default function CurriculumDashboard() {
         if (data) {
           if (data.daysPerWeek) setDaysPerWeek(data.daysPerWeek);
           if (data.periodsPerDay) setPeriodsPerDay(data.periodsPerDay);
-          if (data.classes) setClasses(data.classes);
+          if (data.classes) setClasses(sortClassNames(data.classes));
           if (data.homeroomTeachers) setHomeroomTeachers(data.homeroomTeachers);
           if (data.piketTeachers) setPiketTeachers(normalizePiketTeachers(data.piketTeachers));
           if (data.teachingLoads) setTeachingLoads(data.teachingLoads);
@@ -252,7 +260,7 @@ export default function CurriculumDashboard() {
           timeOff: doc.data().timeOff || [],
           isVirtual: Boolean(doc.data().isVirtual),
         }));
-        setTeachers(t as Teacher[]);
+        setTeachers(sortByPersonName(t as Teacher[], (x) => x.name, 'asc'));
       } catch (error) {
         console.error("Error fetching teachers", error);
       } finally {
@@ -269,7 +277,7 @@ export default function CurriculumDashboard() {
     }
     if (updates.daysPerWeek !== undefined) setDaysPerWeek(updates.daysPerWeek);
     if (updates.periodsPerDay !== undefined) setPeriodsPerDay(updates.periodsPerDay);
-    if (updates.classes !== undefined) setClasses(updates.classes);
+    if (updates.classes !== undefined) setClasses(sortClassNames(updates.classes));
     if (updates.homeroomTeachers !== undefined) setHomeroomTeachers(updates.homeroomTeachers);
     if (updates.piketTeachers !== undefined) setPiketTeachers(updates.piketTeachers);
     if (updates.teachingLoads !== undefined) setTeachingLoads(updates.teachingLoads);
@@ -1912,11 +1920,26 @@ function BebanMengajarPanel({ classes, teachers, loads, updateMasterData, daysPe
     setSelectedLoadIds([]);
   };
 
-  const filteredLoads = (loads || []).filter((l: TeachingLoad) => {
-    if (filterClass && l.className !== filterClass) return false;
-    if (filterTeacher && l.teacherId !== filterTeacher) return false;
-    return true;
-  });
+  const teacherNameById = new Map<string, string>(
+    (teachers || []).map((t: Teacher) => [t.uid, t.name || ''])
+  );
+  const filteredLoads = [...(loads || [])]
+    .filter((l: TeachingLoad) => {
+      if (filterClass && l.className !== filterClass) return false;
+      if (filterTeacher && l.teacherId !== filterTeacher) return false;
+      return true;
+    })
+    .sort((a: TeachingLoad, b: TeachingLoad) => {
+      const clsCmp = compareClassName(a.className, b.className, 'asc');
+      if (clsCmp !== 0) return clsCmp;
+      const subjCmp = compareTextId(a.subject, b.subject, 'asc');
+      if (subjCmp !== 0) return subjCmp;
+      return comparePersonName(
+        teacherNameById.get(a.teacherId) || a.teacherId,
+        teacherNameById.get(b.teacherId) || b.teacherId,
+        'asc'
+      );
+    });
 
   if (loading) {
     return <div className="text-center py-10"><div className="animate-spin w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full mx-auto"></div></div>;
@@ -3439,22 +3462,38 @@ function ManajemenSiswaPanel({ classes, isTestingMode, isReadOnly, tenantId, act
     }
   };
 
-  const filteredStudents = students.filter(s => {
-    const clsMatch =
-      filterClass === 'all'
-        ? true
-        : filterClass === 'unassigned'
-          ? !s.className
-          : s.className === filterClass;
-    if (!clsMatch) return false;
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      String(s.name || '').toLowerCase().includes(q) ||
-      String(s.nisn || '').toLowerCase().includes(q) ||
-      String(s.className || '').toLowerCase().includes(q)
-    );
-  });
+  const [studentSort, setStudentSort] = useState<'name_asc' | 'name_desc' | 'class_asc' | 'nisn_asc'>('class_asc');
+  const studentSortOptions: readonly TableSortOption<'name_asc' | 'name_desc' | 'class_asc' | 'nisn_asc'>[] = [
+    { value: 'class_asc', label: 'Kelas → Nama' },
+    { value: 'name_asc', label: 'Nama A → Z' },
+    { value: 'name_desc', label: 'Nama Z → A' },
+    { value: 'nisn_asc', label: 'NISN' },
+  ];
+
+  const filteredStudents = [...students]
+    .filter(s => {
+      const clsMatch =
+        filterClass === 'all'
+          ? true
+          : filterClass === 'unassigned'
+            ? !s.className
+            : s.className === filterClass;
+      if (!clsMatch) return false;
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        String(s.name || '').toLowerCase().includes(q) ||
+        String(s.nisn || '').toLowerCase().includes(q) ||
+        String(s.className || '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      if (studentSort === 'name_asc') return comparePersonName(a.name, b.name, 'asc');
+      if (studentSort === 'name_desc') return comparePersonName(a.name, b.name, 'desc');
+      if (studentSort === 'nisn_asc') return compareTextId(a.nisn, b.nisn, 'asc');
+      const clsCmp = compareClassName(a.className, b.className, 'asc');
+      return clsCmp !== 0 ? clsCmp : comparePersonName(a.name, b.name, 'asc');
+    });
 
   const totalPages = Math.ceil(filteredStudents.length / itemsPerPage);
   const paginatedStudents = filteredStudents.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
@@ -3477,6 +3516,11 @@ function ManajemenSiswaPanel({ classes, isTestingMode, isReadOnly, tenantId, act
               className="pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-sm bg-white outline-none focus:border-blue-500 w-48"
             />
           </div>
+          <TableSortControl
+            value={studentSort}
+            onChange={(next) => { setStudentSort(next); setCurrentPage(1); }}
+            options={studentSortOptions}
+          />
           <button
             disabled={isReadOnly}
             onClick={() => setShowPromotionModal(true)}

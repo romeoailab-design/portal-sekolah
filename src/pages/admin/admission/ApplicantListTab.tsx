@@ -9,6 +9,22 @@ import { Search, Eye, Filter, ChevronLeft, ChevronRight, ArrowUpDown, Download, 
 import ApplicantDetailModal from './ApplicantDetailModal';
 import { useTenant } from '../../../foundation/tenant/TenantContext';
 import { PermissionGuard } from '../../../components/PermissionGuard';
+import {
+  comparePersonName,
+  compareTextId,
+  compareTimestamp,
+  sortClassNames,
+} from '../../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../../components/shared/TableSortControl';
+
+type ApplicantSortPreset = 'newest' | 'oldest' | 'name_asc' | 'name_desc' | 'school_asc';
+const APPLICANT_SORT_OPTIONS: readonly TableSortOption<ApplicantSortPreset>[] = [
+  { value: 'newest', label: 'Terbaru' },
+  { value: 'oldest', label: 'Terlama' },
+  { value: 'name_asc', label: 'Nama A → Z' },
+  { value: 'name_desc', label: 'Nama Z → A' },
+  { value: 'school_asc', label: 'Asal Sekolah A → Z' },
+];
 
 export default function ApplicantListTab() {
   const { activeTenant } = useTenant();
@@ -44,7 +60,7 @@ export default function ApplicantListTab() {
     if (appRes.isSuccess) setApplicants(appRes.getValue()!);
     if (waveRes.isSuccess) setWaves(waveRes.getValue()!);
     if (currRes && currRes.isSuccess && Array.isArray(currRes.getValue()?.classes)) {
-      setAvailableClasses(currRes.getValue()!.classes!);
+      setAvailableClasses(sortClassNames(currRes.getValue()!.classes!));
     }
     setLoading(false);
   };
@@ -131,13 +147,39 @@ export default function ApplicantListTab() {
     URL.revokeObjectURL(url);
   };
 
+  const [sortPreset, setSortPreset] = useState<ApplicantSortPreset>('newest');
+
   const handleSort = (field: 'createdAt' | 'fullName' | 'registrationNumber') => {
     if (sortField === field) {
-      setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc');
+      const nextDir = sortDirection === 'asc' ? 'desc' : 'asc';
+      setSortDirection(nextDir);
+      if (field === 'fullName') setSortPreset(nextDir === 'asc' ? 'name_asc' : 'name_desc');
+      else if (field === 'createdAt') setSortPreset(nextDir === 'desc' ? 'newest' : 'oldest');
     } else {
+      const nextDir = field === 'fullName' ? 'asc' : 'desc';
       setSortField(field);
+      setSortDirection(nextDir);
+      if (field === 'fullName') setSortPreset('name_asc');
+      else if (field === 'createdAt') setSortPreset('newest');
+    }
+  };
+
+  const handlePresetSortChange = (preset: ApplicantSortPreset) => {
+    setSortPreset(preset);
+    if (preset === 'newest') {
+      setSortField('createdAt');
+      setSortDirection('desc');
+    } else if (preset === 'oldest') {
+      setSortField('createdAt');
+      setSortDirection('asc');
+    } else if (preset === 'name_asc') {
+      setSortField('fullName');
+      setSortDirection('asc');
+    } else if (preset === 'name_desc') {
+      setSortField('fullName');
       setSortDirection('desc');
     }
+    setCurrentPage(1);
   };
 
   const filteredAndSorted = useMemo(() => {
@@ -148,25 +190,22 @@ export default function ApplicantListTab() {
       return true;
     });
 
-    result = result.sort((a, b) => {
-      let valA = a[sortField] || '';
-      let valB = b[sortField] || '';
-      
-      if (sortField === 'createdAt') {
-        valA = a.createdAt;
-        valB = b.createdAt;
-      } else if (typeof valA === 'string') {
-        valA = valA.toLowerCase();
-        valB = (valB as string).toLowerCase();
+    result = [...result].sort((a, b) => {
+      if (sortPreset === 'school_asc') {
+        const schCmp = compareTextId(a.schoolOrigin, b.schoolOrigin, 'asc');
+        return schCmp !== 0 ? schCmp : comparePersonName(a.fullName, b.fullName, 'asc');
       }
-
-      if (valA < valB) return sortDirection === 'asc' ? -1 : 1;
-      if (valA > valB) return sortDirection === 'asc' ? 1 : -1;
-      return 0;
+      if (sortField === 'createdAt') {
+        return compareTimestamp(a.createdAt, b.createdAt, sortDirection);
+      }
+      if (sortField === 'fullName') {
+        return comparePersonName(a.fullName, b.fullName, sortDirection);
+      }
+      return compareTextId(a.registrationNumber, b.registrationNumber, sortDirection);
     });
 
     return result;
-  }, [applicants, search, statusFilter, waveFilter, sortField, sortDirection]);
+  }, [applicants, search, statusFilter, waveFilter, sortField, sortDirection, sortPreset]);
 
   // Pagination logic
   const totalPages = Math.ceil(filteredAndSorted.length / itemsPerPage);
@@ -197,7 +236,12 @@ export default function ApplicantListTab() {
               className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
             />
           </div>
-          <div className="flex flex-col sm:flex-row items-center gap-2 w-full md:w-auto">
+          <div className="flex flex-col sm:flex-row flex-wrap items-center gap-2 w-full md:w-auto">
+            <TableSortControl
+              value={sortPreset}
+              onChange={handlePresetSortChange}
+              options={APPLICANT_SORT_OPTIONS}
+            />
             <div className="flex items-center w-full sm:w-auto bg-white border border-gray-300 rounded-lg overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
               <div className="pl-3 py-2 bg-gray-50 border-r border-gray-200">
                 <Filter className="w-4 h-4 text-gray-500" />

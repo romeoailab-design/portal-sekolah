@@ -32,6 +32,7 @@ import {
   SchoolArchiveDetail,
 } from '../../lib/exportUtils';
 import { useRegisterTutorTab } from '../../contexts/TutorContext';
+import { compareClassName, comparePersonName, sortClassNames } from '../../lib/sortUtils';
 
 export default function SuperAdminDashboard() {
   const { profile, hasPermission } = useAuth();
@@ -604,24 +605,31 @@ function DatabaseAndArchivePanel() {
   const filteredRecapStudents = useMemo(() => {
     if (!selectedArchive?.students) return [];
     const q = recapSearch.trim().toLowerCase();
-    return selectedArchive.students.filter((s) => {
-      const matchClass = recapClassFilter === 'all' || s.className === recapClassFilter;
-      const matchQuery =
-        !q ||
-        s.name.toLowerCase().includes(q) ||
-        String(s.nisn || '').toLowerCase().includes(q) ||
-        String(s.email || '').toLowerCase().includes(q);
-      return matchClass && matchQuery;
-    });
+    return selectedArchive.students
+      .filter((s) => {
+        const matchClass = recapClassFilter === 'all' || s.className === recapClassFilter;
+        const matchQuery =
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          String(s.nisn || '').toLowerCase().includes(q) ||
+          String(s.email || '').toLowerCase().includes(q);
+        return matchClass && matchQuery;
+      })
+      .sort((a, b) => {
+        const clsCmp = compareClassName(a.className, b.className, 'asc');
+        return clsCmp !== 0 ? clsCmp : comparePersonName(a.name, b.name, 'asc');
+      });
   }, [selectedArchive, recapSearch, recapClassFilter]);
 
   if (viewState === 'recap' && selectedArchive) {
-    const classOptions = Array.from(
-      new Set([
-        ...(selectedArchive.classes || []),
-        ...selectedArchive.students.map((s) => s.className).filter(Boolean),
-      ])
-    ).sort();
+    const classOptions = sortClassNames(
+      Array.from(
+        new Set([
+          ...(selectedArchive.classes || []),
+          ...selectedArchive.students.map((s) => s.className).filter(Boolean),
+        ])
+      )
+    );
 
     return (
       <div className="space-y-6">

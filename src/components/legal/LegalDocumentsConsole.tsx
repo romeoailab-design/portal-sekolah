@@ -23,6 +23,7 @@ import { db } from '../../lib/firebase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTenant } from '../../foundation/tenant/TenantContext';
 import { usePeriod } from '../../contexts/PeriodContext';
+import { comparePersonName } from '../../lib/sortUtils';
 import { getCurriculumMasterResult } from '../../domains/teacher/services';
 import { isPlatformStaffUser } from '../../foundation/security/platformRoles';
 import {
@@ -290,7 +291,7 @@ export default function LegalDocumentsConsole({
             roleLabel: PTK_ROLE_LABELS[topRole] || 'PTK',
           };
         })
-        .sort((a, b) => a.name.localeCompare(b.name));
+        .sort((a, b) => comparePersonName(a.name, b.name, 'asc'));
       setTeachers(teacherRows);
 
       // Calibrate Permendagri 83/2022 defaults for school jenjang & unified continuous sequence

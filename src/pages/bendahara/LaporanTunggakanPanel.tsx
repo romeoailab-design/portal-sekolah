@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { compareClassName, comparePersonName, sortClassNames } from '../../lib/sortUtils';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { useTenant } from '../../foundation/tenant/TenantContext';
@@ -72,10 +73,12 @@ export default function LaporanTunggakanPanel() {
           }
         });
       }
-      activeStudents.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      activeStudents.sort(
+        (a, b) => compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc')
+      );
       setAllActiveStudents(activeStudents);
 
-      const sortedClasses = Array.from(classSet).sort((a, b) => a.localeCompare(b, 'id'));
+      const sortedClasses = sortClassNames(Array.from(classSet));
       setClassOptions(sortedClasses);
 
       if (eventRes?.isSuccess) {

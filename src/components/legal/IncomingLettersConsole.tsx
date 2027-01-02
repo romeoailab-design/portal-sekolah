@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { comparePersonName } from '../../lib/sortUtils';
 import {
   Inbox,
   Plus,
@@ -245,7 +246,7 @@ export default function IncomingLettersConsole({
             roleLabel: PTK_ROLE_LABELS[topRole] || 'PTK',
           };
         })
-        .sort((a, b) => a.name.localeCompare(b.name, 'id'));
+        .sort((a, b) => comparePersonName(a.name, b.name, 'asc'));
 
       setStaffList(staffRows);
     } catch (err) {

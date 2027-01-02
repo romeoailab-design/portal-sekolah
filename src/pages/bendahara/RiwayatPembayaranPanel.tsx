@@ -1,11 +1,23 @@
 import React, { useState, useEffect } from 'react';
 import { getRecentPaymentsResult } from '../../domains/finance/services';
 import { Search } from 'lucide-react';
+import { comparePersonName, compareTimestamp } from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
+
+type PaymentSortOption = 'newest' | 'oldest' | 'name_asc' | 'name_desc' | 'amount_desc';
+const PAYMENT_SORT_OPTIONS: readonly TableSortOption<PaymentSortOption>[] = [
+  { value: 'newest', label: 'Terbaru' },
+  { value: 'oldest', label: 'Terlama' },
+  { value: 'name_asc', label: 'Nama Siswa A → Z' },
+  { value: 'name_desc', label: 'Nama Siswa Z → A' },
+  { value: 'amount_desc', label: 'Nominal Terbesar' },
+];
 
 export default function RiwayatPembayaranPanel() {
   const [payments, setPayments] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [sortBy, setSortBy] = useState<PaymentSortOption>('newest');
 
   useEffect(() => {
     fetchPayments();
@@ -27,25 +39,40 @@ export default function RiwayatPembayaranPanel() {
     }
   };
 
-  const filtered = payments.filter(p => 
-    p.studentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    p.nisn?.includes(searchTerm) ||
-    p.billingEventTitle?.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const filtered = [...payments]
+    .filter(p =>
+      p.studentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      p.nisn?.includes(searchTerm) ||
+      p.billingEventTitle?.toLowerCase().includes(searchTerm.toLowerCase())
+    )
+    .sort((a, b) => {
+      if (sortBy === 'oldest') return compareTimestamp(a.paymentDate || a.createdAt, b.paymentDate || b.createdAt, 'asc');
+      if (sortBy === 'name_asc') return comparePersonName(a.studentName, b.studentName, 'asc');
+      if (sortBy === 'name_desc') return comparePersonName(a.studentName, b.studentName, 'desc');
+      if (sortBy === 'amount_desc') return (Number(b.amount) || 0) - (Number(a.amount) || 0);
+      return compareTimestamp(a.paymentDate || a.createdAt, b.paymentDate || b.createdAt, 'desc');
+    });
 
   return (
     <div className="space-y-4">
-      <div className="flex justify-between items-center mb-4">
+      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-4">
         <h2 className="text-lg font-semibold text-gray-900">Riwayat Pembayaran Terbaru</h2>
-        <div className="relative">
-          <Search className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
-          <input 
-            type="text" 
-            placeholder="Cari transaksi..." 
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="pl-10 pr-4 py-2 border border-gray-300 rounded-lg text-sm w-full sm:w-72 focus:outline-none focus:ring-2 focus:ring-teal-500"
+        <div className="flex flex-wrap items-center gap-2">
+          <TableSortControl
+            value={sortBy}
+            onChange={setSortBy}
+            options={PAYMENT_SORT_OPTIONS}
           />
+          <div className="relative">
+            <Search className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
+            <input 
+              type="text" 
+              placeholder="Cari transaksi..." 
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className="pl-10 pr-4 py-2 border border-gray-300 rounded-lg text-sm w-full sm:w-64 focus:outline-none focus:ring-2 focus:ring-teal-500"
+            />
+          </div>
         </div>
       </div>
 

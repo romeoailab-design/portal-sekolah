@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { compareClassName, comparePersonName, sortClassNames } from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
 import {
   CreditCard,
   Upload,
@@ -116,7 +118,7 @@ export default function StudentCardStudioPanel() {
               };
             })
             .filter((s: any) => s.status !== 'suspended' && (!tenantId || tenantId === 'default' || !s.tenantId || s.tenantId === tenantId))
-            .sort((a, b) => (a.className || '').localeCompare(b.className || '') || a.name.localeCompare(b.name));
+            .sort((a, b) => compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc'));
           setStudents(list);
           if (list.length > 0) {
             setPreviewStudentId(list[0].uid);
@@ -131,13 +133,20 @@ export default function StudentCardStudioPanel() {
     loadAll();
   }, [tenantId, activeTenant?.name]);
 
+  const [cardSort, setCardSort] = useState<'class_asc' | 'name_asc' | 'name_desc'>('class_asc');
+  const cardSortOptions: readonly TableSortOption<'class_asc' | 'name_asc' | 'name_desc'>[] = [
+    { value: 'class_asc', label: 'Kelas → Nama' },
+    { value: 'name_asc', label: 'Nama A → Z' },
+    { value: 'name_desc', label: 'Nama Z → A' },
+  ];
+
   const classOptions = useMemo(() => {
-    return Array.from(new Set(students.map((s) => s.className).filter(Boolean) as string[])).sort();
+    return sortClassNames(Array.from(new Set(students.map((s) => s.className).filter(Boolean) as string[])));
   }, [students]);
 
   const filteredStudents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return students.filter((s) => {
+    const list = students.filter((s) => {
       const matchClass = classFilter === 'ALL' || (s.className || '') === classFilter;
       const matchSearch =
         !q ||
@@ -147,7 +156,12 @@ export default function StudentCardStudioPanel() {
         (s.address || '').toLowerCase().includes(q);
       return matchClass && matchSearch;
     });
-  }, [students, classFilter, searchTerm]);
+    return [...list].sort((a, b) => {
+      if (cardSort === 'name_asc') return comparePersonName(a.name, b.name, 'asc');
+      if (cardSort === 'name_desc') return comparePersonName(a.name, b.name, 'desc');
+      return compareClassName(a.className, b.className, 'asc') || comparePersonName(a.name, b.name, 'asc');
+    });
+  }, [students, classFilter, searchTerm, cardSort]);
 
   const previewStudent: StudentCardData = useMemo(() => {
     const found = students.find((s) => s.uid === previewStudentId) || students[0];
@@ -760,6 +774,11 @@ export default function StudentCardStudioPanel() {
                     </option>
                   ))}
                 </select>
+                <TableSortControl
+                  value={cardSort}
+                  onChange={setCardSort}
+                  options={cardSortOptions}
+                />
                 <div className="relative">
                   <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input

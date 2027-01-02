@@ -18,6 +18,13 @@ import { useOnboarding } from '../../contexts/OnboardingContext';
 import { useTenant } from '../../foundation/tenant/TenantContext';
 import { isPlatformStaffUser } from '../../foundation/security/platformRoles';
 import {
+  compareClassName,
+  comparePersonName,
+  compareTimestamp,
+  sortClassNames,
+} from '../../lib/sortUtils';
+import { TableSortControl, type TableSortOption } from '../../components/shared/TableSortControl';
+import {
   loadSchoolLetterhead,
   loadSchoolNumberingConfig,
   computeUnifiedNextSequence,
@@ -888,7 +895,7 @@ function LettersPanel() {
     studentRecipients.forEach((s) => {
       if (s.className) set.add(s.className);
     });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+    return sortClassNames(Array.from(set));
   }, [studentRecipients]);
 
   const fetchRelationalRecipients = async () => {
@@ -956,11 +963,9 @@ function LettersPanel() {
           )
         )
         .sort((a, b) => {
-          const clsCmp = (a.className || 'ZZZ').localeCompare(b.className || 'ZZZ', 'id', {
-            numeric: true,
-          });
+          const clsCmp = compareClassName(a.className, b.className, 'asc');
           if (clsCmp !== 0) return clsCmp;
-          return a.name.localeCompare(b.name, 'id');
+          return comparePersonName(a.name, b.name, 'asc');
         });
 
       const teachers = rawUsers
@@ -973,7 +978,7 @@ function LettersPanel() {
           return staffRoles.has(primaryRole);
         })
         .map((u) => normalizeUserDocToMailMergeRecipient(u, 'teacher'))
-        .sort((a, b) => a.name.localeCompare(b.name, 'id'));
+        .sort((a, b) => comparePersonName(a.name, b.name, 'asc'));
 
       setStudentRecipients(students);
       setTeacherRecipients(teachers);
@@ -1666,7 +1671,7 @@ function LettersPanel() {
     (inspectBatchLetter.batchItems as MailMergeLetterItem[]).forEach((it) => {
       if (it.className) set.add(it.className);
     });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+    return sortClassNames(Array.from(set));
   }, [inspectBatchLetter]);
 
   const canSubmit =
@@ -3007,6 +3012,13 @@ function StudentDataPanel() {
   const [showAddForm, setShowAddForm] = useState(false);
   const [newStudent, setNewStudent] = useState({ name: '', nisn: '', className: '', waNumber: '', waParentNumber: '' });
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [studentSort, setStudentSort] = useState<'name_asc' | 'name_desc' | 'class_asc' | 'newest'>('name_asc');
+  const studentSortOptions: readonly TableSortOption<'name_asc' | 'name_desc' | 'class_asc' | 'newest'>[] = [
+    { value: 'name_asc', label: 'Nama A → Z' },
+    { value: 'name_desc', label: 'Nama Z → A' },
+    { value: 'class_asc', label: 'Kelas → Nama' },
+    { value: 'newest', label: 'Terbaru' },
+  ];
 
   useEffect(() => {
     const fetchStudents = async () => {
@@ -3089,10 +3101,23 @@ function StudentDataPanel() {
     }
   };
 
-  const filteredStudents = students.filter(s => 
-    s.name?.toLowerCase().includes(searchTerm.toLowerCase()) || 
-    s.nisn?.includes(searchTerm)
-  );
+  const filteredStudents = [...students]
+    .filter(s =>
+      s.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      s.nisn?.includes(searchTerm) ||
+      s.className?.toLowerCase().includes(searchTerm.toLowerCase())
+    )
+    .sort((a, b) => {
+      if (studentSort === 'name_desc') return comparePersonName(a.name, b.name, 'desc');
+      if (studentSort === 'class_asc') {
+        const clsCmp = compareClassName(a.className, b.className, 'asc');
+        return clsCmp !== 0 ? clsCmp : comparePersonName(a.name, b.name, 'asc');
+      }
+      if (studentSort === 'newest') {
+        return compareTimestamp(a.createdAt, b.createdAt, 'desc');
+      }
+      return comparePersonName(a.name, b.name, 'asc');
+    });
 
   const paginatedStudents = filteredStudents.slice(
     (currentPage - 1) * itemsPerPage,
@@ -3101,16 +3126,21 @@ function StudentDataPanel() {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm]);
+  }, [searchTerm, studentSort]);
 
   return (
     <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
-      <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+      <div className="p-6 border-b border-gray-100 flex flex-col md:flex-row md:justify-between md:items-center gap-3">
         <div>
           <h2 className="text-lg font-bold text-gray-900">Data Kontak Siswa & Orang Tua</h2>
           <p className="text-sm text-gray-500">Kelola nomor WhatsApp untuk keperluan tautan akun orang tua.</p>
         </div>
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <TableSortControl
+            value={studentSort}
+            onChange={setStudentSort}
+            options={studentSortOptions}
+          />
           <div className="relative">
             <Search className="w-5 h-5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input 
