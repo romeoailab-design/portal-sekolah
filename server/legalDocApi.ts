@@ -70,9 +70,10 @@ export function createLegalDocPublicRouter(): Router {
         // ignore
       }
 
-      const storedHash = String(docData.signatureHash || '').toLowerCase();
+      const storedHash = String(docData.signatureHash || '').trim().toLowerCase();
       let computedHash = '';
-      if (docData.origin === 'APP_GENERATED' && docData.signerUid) {
+      const isAppGenerated = docData.origin === 'APP_GENERATED' && Boolean(docData.signerUid);
+      if (isAppGenerated) {
         computedHash = crypto
           .createHash('sha256')
           .update(buildCanonicalPayload({ ...docData, id: docId, tenantId }))
@@ -80,8 +81,22 @@ export function createLegalDocPublicRouter(): Router {
           .toLowerCase();
       }
 
-      const queryMatchesStored = !queryHash || (storedHash.length > 0 && storedHash.startsWith(queryHash));
-      const integrityMatches = !computedHash || !storedHash || computedHash === storedHash;
+      const safeEqualHex = (a: string, b: string): boolean => {
+        if (!a || !b || a.length !== b.length) return false;
+        return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+      };
+
+      // Require >= 24 hex chars when ?hash= is provided (matches printed 24-char QR codes while blocking short prefix brute-force)
+      let queryMatchesStored = false;
+      if (!queryHash) {
+        queryMatchesStored = storedHash.length >= 24;
+      } else if (/^[a-f0-9]{24,64}$/.test(queryHash) && storedHash.length >= queryHash.length) {
+        queryMatchesStored = safeEqualHex(storedHash.slice(0, queryHash.length), queryHash);
+      }
+
+      const integrityMatches = isAppGenerated
+        ? safeEqualHex(computedHash, storedHash)
+        : storedHash.length >= 32;
       const hashMatched = Boolean(storedHash && queryMatchesStored && integrityMatches);
 
       const isActiveStatus = docData.status === 'SIGNED' || docData.status === 'VERIFIED';

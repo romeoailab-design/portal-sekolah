@@ -19,6 +19,7 @@ import {
   upsertDisciplinePointLog,
 } from './disciplinePointsApi';
 import { dispatchNotificationsToUsers } from './pushService';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 
 function genId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
@@ -45,78 +46,30 @@ interface UserProfileInfo {
 }
 
 async function resolveUserInfo(user: SessionUser, requestedTenantId?: string): Promise<UserProfileInfo> {
-  const pool = getDbPool();
-  const roles = new Set<string>();
-  let name = user.displayName || user.email || 'Pengguna';
-  let className = '';
-  let profileTenantId = '';
-
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [user.uid]
-  );
-  if (userRows.length > 0) {
-    try {
-      const p = JSON.parse(userRows[0].data);
-      if (p.role) roles.add(String(p.role));
-      if (Array.isArray(p.additionalRoles)) {
-        p.additionalRoles.forEach((r: any) => r && roles.add(String(r)));
-      }
-      if (p.isPlatformAdmin === true) roles.add('platform_admin');
-      name = p.name || p.displayName || name;
-      className = String(p.className || '');
-      profileTenantId = String(p.tenantId || '');
-      if (String(p.status || '').toLowerCase() === 'graduated') {
-        roles.add('__graduated');
-      }
-    } catch {
-      // ignore
-    }
+  const ctx = await resolveVerifiedCallerContext(user, {
+    requestedTenantId,
+    requireTenant: true,
+  });
+  if (!ctx.ok) {
+    const err: any = new Error(ctx.error || 'Akses ditolak.');
+    err.httpStatus = ctx.status || 403;
+    throw err;
   }
 
-  // Also check tenant_memberships for active roles
-  const [memRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  let resolvedTenantId = String(requestedTenantId || profileTenantId || '');
-  for (const r of memRows) {
-    try {
-      const m = JSON.parse(r.data);
-      if (m.userId === user.uid && m.status !== 'SUSPENDED' && m.status !== 'suspended' && m.status !== 'REVOKED') {
-        if (!resolvedTenantId && m.tenantId) resolvedTenantId = String(m.tenantId);
-        if (!requestedTenantId || m.tenantId === requestedTenantId) {
-          if (Array.isArray(m.roles)) {
-            m.roles.forEach((role: any) => role && roles.add(String(role)));
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const isPlatformStaff = roles.has('platform_admin') || roles.has('platform_engineer');
-  const isSchoolAdmin =
-    isPlatformStaff || roles.has('super_admin') || roles.has('admin') || roles.has('school_admin');
-  const isCurriculumManager = isSchoolAdmin || roles.has('curriculum');
-  const isTeacher = isCurriculumManager || roles.has('teacher');
-  const isStudent = roles.has('student');
-  const isParent = roles.has('parent');
-  const isGraduated = roles.has('__graduated');
-
+  const isGraduated = String(ctx.profile?.status || '').toLowerCase() === 'graduated';
   return {
-    uid: user.uid,
-    name,
-    email: user.email,
-    className,
-    tenantId: resolvedTenantId || 'default',
-    roles,
-    isPlatformStaff,
-    isSchoolAdmin,
-    isCurriculumManager,
-    isTeacher,
-    isStudent,
-    isParent,
+    uid: ctx.uid,
+    name: ctx.displayName,
+    email: ctx.email,
+    className: String(ctx.profile?.className || ''),
+    tenantId: ctx.tenantId,
+    roles: ctx.roles,
+    isPlatformStaff: ctx.isPlatformStaff,
+    isSchoolAdmin: ctx.isSchoolAdmin,
+    isCurriculumManager: ctx.isCurriculumManager,
+    isTeacher: ctx.isTeacher,
+    isStudent: ctx.isStudent,
+    isParent: ctx.isParent,
     isGraduated,
   };
 }
@@ -129,12 +82,14 @@ async function getOfficialTeacherAssignments(
   const pairMap = new Map<string, { className: string; subject: string }>();
 
   const [schedRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'schedules'`
+    `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'schedules' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [tenantId]
   );
   for (const r of schedRows) {
     try {
       const s = JSON.parse(r.data);
-      const tenantOk = !s.tenantId || !tenantId || tenantId === 'default' || s.tenantId === tenantId;
+      const docTenant = sanitizeStrictTenantId(s.tenantId || r.tenant_id || '');
+      const tenantOk = !docTenant || docTenant === tenantId;
       if (tenantOk && s.teacherId === teacherUid && s.className && s.subject) {
         const key = `${norm(s.className)}::${norm(s.subject)}`;
         pairMap.set(key, { className: String(s.className).trim(), subject: String(s.subject).trim() });
@@ -145,13 +100,15 @@ async function getOfficialTeacherAssignments(
   }
 
   const [currRows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, data FROM app_documents WHERE collection_path = 'curriculum_data'`
+    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'curriculum_data' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [tenantId]
   );
   for (const r of currRows) {
     if (String(r.doc_id || '').startsWith('academic_calendar')) continue;
     try {
       const d = JSON.parse(r.data);
-      const tenantOk = !d.tenantId || !tenantId || tenantId === 'default' || d.tenantId === tenantId;
+      const docTenant = sanitizeStrictTenantId(d.tenantId || r.tenant_id || '');
+      const tenantOk = !docTenant || docTenant === tenantId;
       if (!tenantOk || !Array.isArray(d.teachingLoads)) continue;
       for (const l of d.teachingLoads) {
         if (l.teacherId === teacherUid && l.className && l.subject) {
@@ -172,14 +129,16 @@ async function getOfficialTeacherAssignments(
 async function getClassStudents(tenantId: string, className: string): Promise<{ uid: string; name: string; nisn: string; email: string }[]> {
   const pool = getDbPool();
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, data FROM app_documents WHERE collection_path = 'users'`
+    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [tenantId]
   );
   const targetCls = norm(className);
   const students: { uid: string; name: string; nisn: string; email: string }[] = [];
   for (const r of rows) {
     try {
       const u = JSON.parse(r.data);
-      const tenantOk = !u.tenantId || !tenantId || tenantId === 'default' || u.tenantId === tenantId;
+      const docTenant = sanitizeStrictTenantId(u.tenantId || r.tenant_id || '');
+      const tenantOk = !docTenant || docTenant === tenantId;
       if (
         tenantOk &&
         u.role === 'student' &&
@@ -246,6 +205,21 @@ async function isParentLinkedToStudent(parentUid: string, studentId: string, ten
 
 export function createLmsRouter(): Router {
   const router = Router();
+
+  // Router-level auth, account status, and multi-tenant membership gate
+  router.use(async (req: Request, res: Response, next) => {
+    const session = getSessionUser(req);
+    if (!session) return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
+    const reqTenant = String(req.body?.tenantId || req.query.tenantId || '').trim();
+    const ctx = await resolveVerifiedCallerContext(session, {
+      requestedTenantId: reqTenant || undefined,
+      requireTenant: true,
+    });
+    if (!ctx.ok) {
+      return res.status(ctx.status || 403).json({ success: false, error: ctx.error || 'Akses ditolak.' });
+    }
+    next();
+  });
 
   // 1. TEACHER: List (and auto-provision) official rooms from Waka Kurikulum assignments
   router.get('/teacher/rooms', async (req: Request, res: Response) => {
@@ -1610,11 +1584,14 @@ export function createLmsRouter(): Router {
       let processedCount = 0;
 
       for (const studentUid of ids) {
+        // Strictly restrict physical verification to students enrolled in this assignment's class & tenant
+        const rosterStudent = rosterMap.get(studentUid);
+        if (!rosterStudent) continue;
+
         const [existingSubs] = await pool.query<RowDataPacket[]>(
           `SELECT * FROM lms_submissions WHERE assignment_id = ? AND student_id = ? AND tenant_id = ? LIMIT 1`,
           [assignmentId, studentUid, info.tenantId]
         );
-        const rosterStudent = rosterMap.get(studentUid);
         const studentName = String(existingSubs[0]?.student_name || rosterStudent?.name || 'Siswa');
 
         if (safeAction === 'confirm') {

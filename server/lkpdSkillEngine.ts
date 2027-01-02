@@ -601,10 +601,10 @@ export function validateAndNormalizeStructuredLkpd(
     if (canonical.syncId === 'STAGE_2_CONCRETE' || canonical.syncId === 'STAGE_3_ABSTRACT') {
       const hb = src.hintBox;
       item.hintBox = {
-        judul: String(hb?.judul || 'Kotak Bantuan (Opsional) — Contoh Terisi Sebagian').replace(
-          /\s*\(?\s*DIFF_SUPPORT\s*\)?\s*/gi,
-          ' '
-        ).trim(),
+        judul: String(hb?.judul || 'Kotak Bantuan (Opsional) — Contoh Terisi Sebagian')
+          .replace(/(?:\(\s*DIFF_SUPPORT\s*\)|DIFF_SUPPORT)/gi, ' ')
+          .replace(/\s{2,}/g, ' ')
+          .trim(),
         langkahAwalTerisi: String(
           hb?.langkahAwalTerisi ||
             'Contoh langkah awal terisi sebagian: identifikasi data utama yang diketahui terlebih dahulu, lalu amati pola perubahannya secara bertahap.'
@@ -653,10 +653,10 @@ export function validateAndNormalizeStructuredLkpd(
 
       const bos = src.tantanganLevelBos;
       item.tantanganLevelBos = {
-        judul: String(bos?.judul || 'Tantangan Level Bos (Opsional — Pengayaan)').replace(
-          /\s*\(?\s*DIFF_ENRICHMENT\s*\)?\s*/gi,
-          ' '
-        ).trim(),
+        judul: String(bos?.judul || 'Tantangan Level Bos (Opsional — Pengayaan)')
+          .replace(/(?:\(\s*DIFF_ENRICHMENT\s*\)|DIFF_ENRICHMENT)/gi, ' ')
+          .replace(/\s{2,}/g, ' ')
+          .trim(),
         skenario: String(
           bos?.skenario ||
             'Jika salah satu kondisi atau variabel utama pada Misi Dunia Nyata di atas diubah, situasi baru akan muncul.'
@@ -800,9 +800,17 @@ export function validateAndNormalizeStructuredLkpd(
     Boolean(lkpdDoc.tahapanLkpd[4]?.refleksiSatuKalimatPrompt) &&
     Boolean(lkpdDoc.tahapanLkpd[4]?.tantanganLevelBos);
 
-  // SYNC_01 heuristic: reject multiple-choice-only worksheets (if >70% items look like A./B./C./D. options)
+  // SYNC_01 heuristic: reject multiple-choice-only worksheets (linear-time O(n) check, immune to ReDoS)
   const allItems = lkpdDoc.tahapanLkpd.flatMap((st) => st.aktivitasAtauSoal);
-  const mcLikeCount = allItems.filter((q) => /\bA\.\s+.*\bB\.\s+.*\bC\.\s+/s.test(q)).length;
+  const mcLikeCount = allItems.filter((q) => {
+    const s = String(q || '');
+    const idxA = s.search(/\bA\.\s/);
+    if (idxA < 0) return false;
+    const afterA = s.slice(idxA + 2);
+    const idxB = afterA.search(/\bB\.\s/);
+    if (idxB < 0) return false;
+    return afterA.slice(idxB + 2).search(/\bC\.\s/) >= 0;
+  }).length;
   const notOnlyMultipleChoice = allItems.length === 0 || mcLikeCount / allItems.length < 0.7;
 
   const formulaIssues = auditDocumentFormulas(lkpdDoc);

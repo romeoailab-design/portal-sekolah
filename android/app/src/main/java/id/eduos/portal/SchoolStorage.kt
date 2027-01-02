@@ -90,12 +90,20 @@ class SchoolStorage(context: Context) {
 
         fun extractOrigin(url: String): String? {
             val uri = try {
-                URI(url)
+                URI(url.trim())
             } catch (_: Exception) {
                 return null
             }
             val scheme = uri.scheme?.lowercase() ?: return null
             val host = uri.host?.lowercase() ?: return null
+            if (host.isEmpty() || (!host.contains('.') && host != "localhost")) {
+                return null
+            }
+            val isAllowedScheme =
+                scheme == "https" || (scheme == "http" && (host == "localhost" || host == "10.0.2.2"))
+            if (!isAllowedScheme) {
+                return null
+            }
             val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
             return "$scheme://$host$portSuffix"
         }

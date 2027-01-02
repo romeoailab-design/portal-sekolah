@@ -12,6 +12,7 @@ import {
   getUserNotificationPrefs,
   isFcmConfigured,
 } from './pushService';
+import { resolveVerifiedCallerContext } from './securityContext';
 
 async function getCallerRoles(uid: string): Promise<Set<string>> {
   const pool = getDbPool();
@@ -231,17 +232,25 @@ export function createNotificationsRouter(): Router {
     }
   });
 
-  // 6. KS / Admin / Kurikulum sends Urgent SOP Absensi reminder to specific teacher(s) (RBAC-enforced)
+  // 6. KS / Admin / Kurikulum sends Urgent SOP Absensi reminder to specific teacher(s) (RBAC + Tenant-Locked)
   router.post('/sop-reminder', async (req: Request, res: Response) => {
     try {
       const user = getSessionUser(req);
       if (!user) {
         return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
       }
-      const roles = await getCallerRoles(user.uid);
-      const allowed = ['admin', 'super_admin', 'school_admin', 'curriculum', 'platform_admin'].some((r) =>
-        roles.has(r),
-      );
+      const { tenantId, teacherIds, customMessage } = req.body || {};
+      const ctx = await resolveVerifiedCallerContext(user, {
+        requestedTenantId: tenantId || undefined,
+        requireTenant: true,
+      });
+      if (!ctx.ok || !ctx.tenantId) {
+        return res.status(ctx.status || 403).json({
+          success: false,
+          error: ctx.error || 'Akses ditolak: sekolah tidak valid.',
+        });
+      }
+      const allowed = ctx.isPlatformStaff || ctx.isSchoolAdmin || ctx.isCurriculumManager;
       if (!allowed) {
         return res.status(403).json({
           success: false,
@@ -249,7 +258,6 @@ export function createNotificationsRouter(): Router {
         });
       }
 
-      const { tenantId, teacherIds, customMessage } = req.body || {};
       const ids: string[] = Array.isArray(teacherIds)
         ? teacherIds.map((x: any) => String(x || '').trim()).filter(Boolean)
         : [];
@@ -262,7 +270,7 @@ export function createNotificationsRouter(): Router {
         'Pengingat dari Kepala Sekolah: Mohon segera melengkapi absensi & jurnal KBM yang belum tercatat sesuai SOP sekolah.';
 
       const result = await dispatchNotificationsToUsers({
-        tenantId: tenantId || 'default',
+        tenantId: ctx.tenantId,
         userIds: ids,
         excludeUserId: user.uid,
         category: 'sop_absensi',
@@ -280,17 +288,25 @@ export function createNotificationsRouter(): Router {
     }
   });
 
-  // 7. Waka Kurikulum notifies all teachers when Jadwal KBM / Ujian is published or revised (RBAC-enforced)
+  // 7. Waka Kurikulum notifies all teachers when Jadwal KBM / Ujian is published or revised (RBAC + Tenant-Locked)
   router.post('/schedule-published', async (req: Request, res: Response) => {
     try {
       const user = getSessionUser(req);
       if (!user) {
         return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
       }
-      const roles = await getCallerRoles(user.uid);
-      const allowed = ['curriculum', 'admin', 'super_admin', 'school_admin', 'platform_admin'].some((r) =>
-        roles.has(r),
-      );
+      const { tenantId, kind, summary } = req.body || {};
+      const ctx = await resolveVerifiedCallerContext(user, {
+        requestedTenantId: tenantId || undefined,
+        requireTenant: true,
+      });
+      if (!ctx.ok || !ctx.tenantId) {
+        return res.status(ctx.status || 403).json({
+          success: false,
+          error: ctx.error || 'Akses ditolak: sekolah tidak valid.',
+        });
+      }
+      const allowed = ctx.isPlatformStaff || ctx.isSchoolAdmin || ctx.isCurriculumManager;
       if (!allowed) {
         return res.status(403).json({
           success: false,
@@ -298,12 +314,11 @@ export function createNotificationsRouter(): Router {
         });
       }
 
-      const { tenantId, kind, summary } = req.body || {};
       const isExam = String(kind || '').toLowerCase() === 'exam';
-      const teacherIds = await findTenantUserIdsByRoles(tenantId || 'default', ['teacher']);
+      const teacherIds = await findTenantUserIdsByRoles(ctx.tenantId, ['teacher']);
 
       const result = await dispatchNotificationsToUsers({
-        tenantId: tenantId || 'default',
+        tenantId: ctx.tenantId,
         userIds: teacherIds,
         excludeUserId: user.uid,
         category: 'schedule',

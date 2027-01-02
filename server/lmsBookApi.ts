@@ -8,6 +8,42 @@ import { getDbPool } from './db';
 import { getSessionUser, SessionUser } from './auth';
 import { getUploadsRootDir } from './storageApi';
 import { callTenantAI } from './aiGateway';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
+
+const ALLOWED_BOOK_ASSET_EXTS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.mp3',
+  '.wav',
+  '.ogg',
+]);
+
+function matchesAllowedAssetMagic(buf: Buffer, assetType: 'pdf' | 'image' | 'audio'): boolean {
+  if (!buf || buf.length < 4) return false;
+  if (assetType === 'pdf') {
+    return buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46; // %PDF
+  }
+  if (assetType === 'image') {
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isJpg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isGif = buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP';
+    return isPng || isJpg || isGif || isWebp;
+  }
+  // audio: ID3 / MPEG sync / RIFF WAVE / OggS
+  const isId3 = buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33;
+  const isMp3Sync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+  const isWav = buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE';
+  const isOgg = buf.toString('ascii', 0, 4) === 'OggS';
+  return isId3 || isMp3Sync || isWav || isOgg;
+}
 
 /**
  * EduOS Phase 2: Interactive Book Engine API Router (`/api/lms/books/*`)
@@ -67,65 +103,32 @@ interface ResolvedUserInfo {
 }
 
 async function resolveUserInfo(session: SessionUser, explicitTenantId?: string): Promise<ResolvedUserInfo> {
-  const pool = getDbPool();
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [session.uid]
-  );
-  const profile = userRows.length > 0 ? JSON.parse(userRows[0].data) : {};
-
-  const roles = new Set<string>();
-  if (profile.role) roles.add(String(profile.role));
-  if (Array.isArray(profile.additionalRoles)) {
-    profile.additionalRoles.forEach((r: any) => r && roles.add(String(r)));
-  }
-  if (Array.isArray(profile.roles)) {
-    profile.roles.forEach((r: any) => r && roles.add(String(r)));
+  const ctx = await resolveVerifiedCallerContext(session, {
+    requestedTenantId: explicitTenantId,
+    requireTenant: true,
+  });
+  if (!ctx.ok) {
+    const err: any = new Error(ctx.error || 'Akses ditolak.');
+    err.httpStatus = ctx.status || 403;
+    throw err;
   }
 
-  const tenantId = String(explicitTenantId || profile.tenantId || 'default').trim() || 'default';
-  const [memRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  for (const row of memRows) {
-    try {
-      const m = JSON.parse(row.data);
-      if (
-        (m.userId === session.uid || norm(m.email) === norm(session.email)) &&
-        (!tenantId || tenantId === 'default' || m.tenantId === tenantId) &&
-        m.status !== 'suspended' &&
-        m.status !== 'disabled'
-      ) {
-        if (m.role) roles.add(String(m.role));
-        if (Array.isArray(m.roles)) m.roles.forEach((r: any) => r && roles.add(String(r)));
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const isSchoolAdmin =
-    roles.has('super_admin') ||
-    roles.has('school_admin') ||
-    roles.has('admin') ||
-    roles.has('platform_admin') ||
-    roles.has('platform_engineer');
-  const isCurriculumManager = isSchoolAdmin || roles.has('curriculum') || roles.has('headmaster');
-  const isTeacher = isCurriculumManager || roles.has('teacher') || roles.has('wali_kelas');
-  const isStudent = roles.has('student');
-  const isGraduated = String(profile.status || '').toLowerCase() === 'graduated';
+  const isSchoolAdmin = ctx.isSchoolAdmin;
+  const isCurriculumManager = ctx.isCurriculumManager || ctx.roles.has('headmaster');
+  const isTeacher = ctx.isTeacher || ctx.roles.has('wali_kelas');
+  const isGraduated = String(ctx.profile?.status || '').toLowerCase() === 'graduated';
 
   return {
-    uid: session.uid,
-    email: session.email,
-    name: String(profile.displayName || profile.name || session.displayName || session.email),
-    tenantId,
-    className: String(profile.className || ''),
-    roles,
+    uid: ctx.uid,
+    email: ctx.email,
+    name: ctx.displayName,
+    tenantId: ctx.tenantId,
+    className: String(ctx.profile?.className || ''),
+    roles: ctx.roles,
     isSchoolAdmin,
     isCurriculumManager,
     isTeacher,
-    isStudent,
+    isStudent: ctx.isStudent,
     isGraduated,
   };
 }
@@ -143,17 +146,19 @@ async function getActiveRoomStudents(
   tenantId: string,
   className: string
 ): Promise<{ uid: string; name: string; email: string }[]> {
-  if (!className) return [];
+  if (!className || !tenantId) return [];
   const pool = getDbPool();
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, data FROM app_documents WHERE collection_path = 'users'`
+    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [tenantId]
   );
   const targetCls = norm(className);
   const result: { uid: string; name: string; email: string }[] = [];
   for (const r of rows) {
     try {
       const u = JSON.parse(r.data);
-      const tenantOk = !u.tenantId || !tenantId || tenantId === 'default' || u.tenantId === tenantId;
+      const docTenant = sanitizeStrictTenantId(u.tenantId || r.tenant_id || '');
+      const tenantOk = !docTenant || docTenant === tenantId;
       if (
         tenantOk &&
         u.role === 'student' &&
@@ -185,6 +190,21 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
 
 export function createLmsBookRouter(): Router {
   const router = Router();
+
+  // Router-level auth, account status, and multi-tenant gate
+  router.use(async (req: Request, res: Response, next) => {
+    const session = getSessionUser(req);
+    if (!session) return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
+    const reqTenant = String(req.body?.tenantId || req.query.tenantId || '').trim();
+    const ctx = await resolveVerifiedCallerContext(session, {
+      requestedTenantId: reqTenant || undefined,
+      requireTenant: true,
+    });
+    if (!ctx.ok) {
+      return res.status(ctx.status || 403).json({ success: false, error: ctx.error || 'Akses ditolak.' });
+    }
+    next();
+  });
 
   // 0. ALUMNI / PERSONAL LICENSED BOOK SHELF (ONLY books with active lms_book_entitlements for this user!)
   router.get('/alumni', async (req: Request, res: Response) => {
@@ -948,12 +968,26 @@ export function createLmsBookRouter(): Router {
       const rootDir = getUploadsRootDir();
       const safeTenant = safeSegment(info.tenantId);
       const safeBook = safeSegment(bookId);
-      const safeOrig = safeSegment(file.originalname || `asset_${Date.now()}`);
+      const rawExt = path.extname(file.originalname || '').toLowerCase();
+      if (!ALLOWED_BOOK_ASSET_EXTS.has(rawExt)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Ekstensi berkas tidak diizinkan. Gunakan ekstensi PDF, PNG/JPG/WebP/GIF, atau MP3/WAV/OGG.',
+        });
+      }
+      if (!matchesAllowedAssetMagic(file.buffer, mimeSpec.type)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Isi berkas tidak sesuai dengan format yang diklaim (validasi signature berkas gagal).',
+        });
+      }
+      const safeOrig = safeSegment(file.originalname || `asset_${Date.now()}${rawExt}`);
       const fileName = `${Date.now()}_${safeOrig}`;
       const relPath = `lms-books/${safeTenant}/${safeBook}/${fileName}`;
       const targetFull = path.resolve(rootDir, relPath);
+      const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
 
-      if (!targetFull.startsWith(rootDir)) {
+      if (!targetFull.startsWith(rootPrefix)) {
         return res.status(400).json({ success: false, error: 'Path penyimpanan tidak valid.' });
       }
 
@@ -1086,14 +1120,17 @@ export function createLmsBookRouter(): Router {
         [bookId, info.tenantId]
       );
 
-      // Enrich user names/emails/status from app_documents('users')
+      // Enrich user names/emails/status strictly scoped to info.tenantId (no cross-tenant PII leak)
       const [userDocs] = await pool.query<RowDataPacket[]>(
-        `SELECT doc_id, data FROM app_documents WHERE collection_path = 'users'`
+        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+        [info.tenantId]
       );
       const userMap = new Map<string, any>();
       for (const r of userDocs) {
         try {
           const u = JSON.parse(r.data);
+          const docTenant = sanitizeStrictTenantId(u.tenantId || r.tenant_id || '');
+          if (docTenant && docTenant !== info.tenantId) continue;
           userMap.set(String(u.uid || r.doc_id), u);
         } catch {}
       }

@@ -3,6 +3,7 @@ import { RowDataPacket } from 'mysql2/promise';
 import { getDbPool } from './db';
 import { getSessionUser, SessionUser } from './auth';
 import { dispatchNotificationsToUsers } from './pushService';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 import {
   buildAppreciationNotePointLogId,
   buildAttendancePointLogId,
@@ -25,71 +26,33 @@ interface ActorContext {
 }
 
 async function resolveActorContext(user: SessionUser, requestedTenantId?: string): Promise<ActorContext> {
-  const pool = getDbPool();
-  const roles = new Set<string>();
-  let name = user.displayName || user.email || 'Pengguna';
-  let className = '';
-  let profileTenantId = '';
-
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [user.uid]
-  );
-  if (userRows.length > 0) {
-    try {
-      const p = JSON.parse(userRows[0].data);
-      if (p.role) roles.add(String(p.role));
-      if (Array.isArray(p.additionalRoles)) {
-        p.additionalRoles.forEach((r: any) => r && roles.add(String(r)));
-      }
-      if (p.isPlatformAdmin === true) roles.add('platform_admin');
-      name = String(p.name || p.displayName || name);
-      className = String(p.className || '');
-      profileTenantId = String(p.tenantId || '');
-    } catch {
-      // ignore
-    }
-  }
-
-  let resolvedTenantId = String(requestedTenantId || profileTenantId || '').trim();
-  const [memRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  for (const r of memRows) {
-    try {
-      const m = JSON.parse(r.data);
-      if (m.userId === user.uid && m.status !== 'SUSPENDED' && m.status !== 'suspended' && m.status !== 'REVOKED') {
-        if (!resolvedTenantId && m.tenantId) resolvedTenantId = String(m.tenantId);
-        if (!requestedTenantId || m.tenantId === requestedTenantId) {
-          if (Array.isArray(m.roles)) {
-            m.roles.forEach((role: any) => role && roles.add(String(role)));
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
+  const ctx = await resolveVerifiedCallerContext(user, {
+    requestedTenantId,
+    requireTenant: true,
+  });
+  if (!ctx.ok) {
+    const err: any = new Error(ctx.error || 'Akses ditolak.');
+    err.httpStatus = ctx.status || 403;
+    throw err;
   }
 
   const isStaff =
-    roles.has('teacher') ||
-    roles.has('curriculum') ||
-    roles.has('admin') ||
-    roles.has('super_admin') ||
-    roles.has('school_admin') ||
-    roles.has('platform_admin') ||
-    roles.has('platform_engineer');
+    ctx.isPlatformStaff ||
+    ctx.isSchoolAdmin ||
+    ctx.isCurriculumManager ||
+    ctx.isTeacher ||
+    ctx.isTu;
 
   return {
-    uid: user.uid,
-    name,
-    email: user.email,
-    tenantId: resolvedTenantId || 'default',
-    className,
-    roles,
+    uid: ctx.uid,
+    name: ctx.displayName,
+    email: ctx.email,
+    tenantId: ctx.tenantId,
+    className: String(ctx.profile?.className || ''),
+    roles: ctx.roles,
     isStaff,
-    isStudent: roles.has('student'),
-    isParent: roles.has('parent'),
+    isStudent: ctx.isStudent,
+    isParent: ctx.isParent,
   };
 }
 
@@ -225,17 +188,20 @@ export async function syncStudentPointsCache(
 
   try {
     const [uRows] = await pool.query<RowDataPacket[]>(
-      `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
+      `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
       [studentUid]
     );
     if (uRows.length > 0) {
       const parsed = JSON.parse(uRows[0].data);
-      parsed.points = totalPts;
-      parsed.pointsUpdatedAt = Date.now();
-      await pool.query(
-        `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'users' AND doc_id = ?`,
-        [JSON.stringify(parsed), Date.now(), studentUid]
-      );
+      const uTenant = sanitizeStrictTenantId(parsed?.tenantId || uRows[0].tenant_id || '');
+      if (!uTenant || uTenant === tenantId) {
+        parsed.points = totalPts;
+        parsed.pointsUpdatedAt = Date.now();
+        await pool.query(
+          `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'users' AND doc_id = ?`,
+          [JSON.stringify(parsed), Date.now(), studentUid]
+        );
+      }
     }
   } catch (err) {
     console.warn('[discipline-points] Failed syncing users.points cache:', err);
@@ -334,6 +300,21 @@ export async function deleteDisciplinePointLog(
 
 export function createDisciplinePointsRouter() {
   const router = Router();
+
+  // Router-level auth, account suspension, and multi-tenant isolation gate
+  router.use(async (req: Request, res: Response, next) => {
+    const session = getSessionUser(req);
+    if (!session) return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
+    const reqTenant = String(req.body?.tenantId || req.query.tenantId || '').trim();
+    const ctx = await resolveVerifiedCallerContext(session, {
+      requestedTenantId: reqTenant || undefined,
+      requireTenant: true,
+    });
+    if (!ctx.ok) {
+      return res.status(ctx.status || 403).json({ success: false, error: ctx.error || 'Akses ditolak.' });
+    }
+    next();
+  });
 
   // 1. SYNC ATTENDANCE POINTS (Teacher / Guru Piket / Admin ONLY)
   router.post('/sync-attendance', async (req: Request, res: Response) => {

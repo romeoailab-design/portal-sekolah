@@ -3,6 +3,7 @@ import { Router, Request, Response } from 'express';
 import { RowDataPacket } from 'mysql2';
 import { getDbPool } from './db';
 import { getSessionUser, SessionUser } from './auth';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 
 /**
  * Secure Multi-Tenant Parent-Student QR Pairing API (`/api/parent-link/*`)
@@ -131,46 +132,21 @@ async function resolveCallerContext(
 
   if (!userData) return null;
 
-  const roles = new Set<string>(
-    [userData.role, ...(Array.isArray(userData.additionalRoles) ? userData.additionalRoles : [])]
-      .filter(Boolean)
-      .map(String)
-  );
-
-  // Resolve verified tenant membership
-  let verifiedTenantId = '';
-  const requested = String(explicitTenantId || '').trim();
-  const [memRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  const memberTenants = new Set<string>();
-  for (const r of memRows) {
-    try {
-      const m = JSON.parse(r.data);
-      if ((m.userId === session.uid || m.userId === matchedDocId) && m.status === 'ACTIVE' && m.tenantId) {
-        memberTenants.add(String(m.tenantId));
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (requested && (memberTenants.has(requested) || requested === userRowTenant)) {
-    verifiedTenantId = requested;
-  } else if (userRowTenant && userRowTenant !== 'default') {
-    verifiedTenantId = userRowTenant;
-  } else if (memberTenants.size > 0) {
-    verifiedTenantId = Array.from(memberTenants)[0];
-  } else {
-    verifiedTenantId = requested || userRowTenant || 'default';
+  const verifiedCtx = await resolveVerifiedCallerContext(session, {
+    poolOrConn: pool,
+    requestedTenantId: explicitTenantId || undefined,
+    requireTenant: true,
+  });
+  if (!verifiedCtx.ok || !verifiedCtx.tenantId) {
+    return null;
   }
 
   return {
     uid: String(userData.uid || matchedDocId),
     docId: matchedDocId,
     userData,
-    tenantId: verifiedTenantId,
-    roles,
+    tenantId: verifiedCtx.tenantId,
+    roles: verifiedCtx.roles,
   };
 }
 
@@ -333,12 +309,20 @@ export function createParentLinkRouter(): Router {
       if (rows.length === 0) return res.status(404).json({ success: false, error: 'Koneksi tidak ditemukan.' });
 
       const relData = JSON.parse(rows[0].data);
+      const relTenant = sanitizeStrictTenantId(relData.tenantId || rows[0].tenant_id || '');
       const relStudentId = String(relData.studentId || '');
       const isOwnerStudent = relStudentId === ctx.uid || relStudentId === ctx.docId;
       const isSchoolAdmin = ctx.roles.has('super_admin') || ctx.roles.has('admin') || ctx.roles.has('tu');
+      const isPlatformStaff = ctx.roles.has('platform_admin') || ctx.roles.has('platform_engineer');
 
-      if (!isOwnerStudent && !isSchoolAdmin) {
+      if (!isOwnerStudent && !isSchoolAdmin && !isPlatformStaff) {
         return res.status(403).json({ success: false, error: 'Akses ditolak (RBAC): Anda tidak berhak memutus koneksi ini.' });
+      }
+      if (!isOwnerStudent && !isPlatformStaff && relTenant && relTenant !== ctx.tenantId) {
+        return res.status(403).json({
+          success: false,
+          error: 'Akses ditolak (Isolasi Sekolah): Koneksi ini milik sekolah lain.',
+        });
       }
 
       const now = Date.now();
@@ -410,21 +394,15 @@ export function createParentLinkRouter(): Router {
           const storedCode = String(u.parentLinkCode || '').trim().toUpperCase();
           if (!storedCode || storedCode !== rawCode) continue;
 
-          // STRICT MULTI-TENANT ISOLATION: must belong to the EXACT same school
-          const stuTenant = String(u.parentLinkCodeTenantId || u.tenantId || r.tenant_id || '').trim();
-          const tenantMatches =
-            !ctx.tenantId ||
-            ctx.tenantId === 'default' ||
-            !stuTenant ||
-            stuTenant === 'default' ||
-            stuTenant === ctx.tenantId;
-          if (!tenantMatches) {
+          // STRICT MULTI-TENANT ISOLATION: must belong to the EXACT same school (no 'default' wildcard)
+          const stuTenant = sanitizeStrictTenantId(u.parentLinkCodeTenantId || u.tenantId || r.tenant_id || '');
+          if (!ctx.tenantId || (stuTenant && stuTenant !== ctx.tenantId)) {
             continue;
           }
 
           matchedStudentDocId = r.doc_id;
           matchedStudent = u;
-          matchedStudentTenant = stuTenant || ctx.tenantId || 'default';
+          matchedStudentTenant = stuTenant || ctx.tenantId;
           break;
         } catch {
           // ignore
@@ -565,9 +543,16 @@ export function createParentLinkRouter(): Router {
         return res.status(403).json({ success: false, error: 'Akses ditolak: Khusus akun Orang Tua.' });
       }
 
-      const parentWaNorm = normalizeIndonesianPhone(
-        req.body?.parentPhone || ctx.userData.waNumber || ctx.userData.phone || ''
-      );
+      // Use parent's stored profile WA/phone as authoritative when present (prevents caller-supplied phone spoofing)
+      const storedParentWa = normalizeIndonesianPhone(ctx.userData.waNumber || ctx.userData.phone || '');
+      const inputParentWa = normalizeIndonesianPhone(req.body?.parentPhone || '');
+      if (storedParentWa.length >= 9 && inputParentWa.length >= 9 && storedParentWa !== inputParentWa) {
+        return res.status(403).json({
+          success: false,
+          error: 'Nomor WhatsApp tidak sesuai dengan nomor yang terdaftar pada profil akun Orang Tua Anda.',
+        });
+      }
+      const parentWaNorm = storedParentWa.length >= 9 ? storedParentWa : inputParentWa;
       if (!parentWaNorm || parentWaNorm.length < 9) {
         return res.status(400).json({
           success: false,
@@ -577,7 +562,8 @@ export function createParentLinkRouter(): Router {
 
       const pool = getDbPool();
       const [rows] = await pool.query<RowDataPacket[]>(
-        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users'`
+        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+        [ctx.tenantId]
       );
 
       let matchedDocId = '';
@@ -588,8 +574,8 @@ export function createParentLinkRouter(): Router {
         try {
           const u = JSON.parse(r.data);
           if (!u || u.role !== 'student') continue;
-          const uTenant = String(u.tenantId || r.tenant_id || 'default').trim();
-          if (ctx.tenantId && ctx.tenantId !== 'default' && uTenant && uTenant !== 'default' && uTenant !== ctx.tenantId) {
+          const uTenant = sanitizeStrictTenantId(u.tenantId || r.tenant_id || '');
+          if (!ctx.tenantId || (uTenant && uTenant !== ctx.tenantId)) {
             continue;
           }
           const uNisn = String(u.nisn || '').replace(/\s+/g, '').trim();
@@ -597,7 +583,7 @@ export function createParentLinkRouter(): Router {
           if (uNisn === rawNisn || uNis === rawNisn) {
             matchedDocId = r.doc_id;
             matchedStudent = u;
-            matchedTenant = uTenant || ctx.tenantId || 'default';
+            matchedTenant = uTenant || ctx.tenantId;
             break;
           }
         } catch {
@@ -665,6 +651,25 @@ export function createParentLinkRouter(): Router {
       const now = Date.now();
       const studentUid = String(matchedStudent.uid || matchedDocId);
       const relationId = `rel_${ctx.uid}_${studentUid}`;
+
+      // Do not allow self-re-linking if student/admin previously revoked this parent's connection
+      const [existingRelRows] = await pool.query<RowDataPacket[]>(
+        `SELECT data FROM app_documents WHERE collection_path = 'parent_student_relations' AND doc_id = ? LIMIT 1`,
+        [relationId]
+      );
+      if (existingRelRows.length > 0) {
+        try {
+          const prevRel = JSON.parse(existingRelRows[0].data);
+          if (String(prevRel?.status || '').toUpperCase() === 'REVOKED') {
+            return res.status(403).json({
+              success: false,
+              error: 'Koneksi akun ini telah diputus oleh siswa/sekolah. Gunakan kode QR undangan baru dari siswa untuk menautkan ulang.',
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
 
       await upsertAppDocument('parents', ctx.uid, matchedTenant, {
         id: ctx.uid,

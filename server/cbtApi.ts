@@ -20,6 +20,7 @@ import {
 import { resolveCbtCapabilities } from '../src/domains/cbt/cbtAccessUtils';
 import { createCbtQuestionBankRouter } from './cbtQuestionBankApi';
 import { createCbtRuntimeRouter } from './cbtRuntimeApi';
+import { resolveConfiguredSecret, resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 import { createCbtAnalyticsRouter } from './cbtAnalyticsApi';
 import { getCachedSessionPackages, invalidateCbtCache } from './cbtCache';
 import type {
@@ -52,7 +53,10 @@ interface CbtSessionCookiePayload {
 }
 
 function getCbtJwtSecret(): string {
-  const base = process.env.SESSION_SECRET || process.env.JWT_SECRET || 'eduos_local_dev_secret_change_me';
+  const base = resolveConfiguredSecret(
+    ['SESSION_SECRET', 'JWT_SECRET'],
+    'SESSION_SECRET / JWT_SECRET (CBT)'
+  );
   return crypto.createHash('sha256').update(`cbt_v1::${base}`).digest('hex');
 }
 
@@ -159,39 +163,15 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
 }
 
 async function getCallerSchoolRoles(uid: string, email: string, tenantId: string): Promise<Set<string>> {
-  const pool = getDbPool();
-  const roles = new Set<string>();
-  const [uRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [uid]
-  );
-  if (uRows.length > 0) {
-    const u = safeJsonParse<Record<string, any>>(uRows[0].data, {});
-    if (u.role) roles.add(String(u.role));
-    if (Array.isArray(u.additionalRoles)) {
-      for (const r of u.additionalRoles) if (r) roles.add(String(r));
+  const ctx = await resolveVerifiedCallerContext(
+    { uid, email },
+    {
+      requestedTenantId: tenantId,
+      requireTenant: true,
     }
-  }
-  const [mRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships' AND (tenant_id = ? OR tenant_id IS NULL)`,
-    [tenantId]
   );
-  for (const row of mRows) {
-    const m = safeJsonParse<Record<string, any>>(row.data, {});
-    if (
-      (m.userId === uid || (email && m.email === email)) &&
-      (!m.tenantId || m.tenantId === tenantId) &&
-      m.status !== 'suspended' &&
-      m.status !== 'disabled'
-    ) {
-      if (m.role) roles.add(String(m.role));
-      if (Array.isArray(m.roles)) for (const r of m.roles) if (r) roles.add(String(r));
-      if (Array.isArray(m.additionalRoles)) {
-        for (const r of m.additionalRoles) if (r) roles.add(String(r));
-      }
-    }
-  }
-  return roles;
+  if (!ctx.ok) return new Set<string>();
+  return ctx.roles;
 }
 
 function mapDelegationRow(row: RowDataPacket): CbtDelegationRecord {
@@ -570,19 +550,25 @@ export function createCbtRouter(): Router {
         return res.status(404).json({ success: false, error: 'Sekolah tidak ditemukan.' });
       }
 
-      const pool = getDbPool();
-      const [uRows] = await pool.query<RowDataPacket[]>(
-        `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-        [portalUser.uid]
-      );
-      const profile = uRows.length > 0 ? safeJsonParse<Record<string, any>>(uRows[0].data, {}) : {};
-      const role = String(profile.role || '');
-      if (role !== 'student' && !(Array.isArray(profile.additionalRoles) && profile.additionalRoles.includes('student'))) {
-        return res.status(403).json({
+      const callerCtx = await resolveVerifiedCallerContext(portalUser, {
+        requestedTenantId: resolved.tenantId,
+        requireTenant: true,
+        allowPlatformCrossTenant: false,
+      });
+      if (!callerCtx.ok) {
+        return res.status(callerCtx.status || 403).json({
           success: false,
-          error: 'Mode masuk SSO Ujian hanya tersedia untuk akun Siswa.',
+          error: callerCtx.error || 'Akses ditolak: Anda bukan siswa aktif di sekolah ini.',
         });
       }
+      if (!callerCtx.isStudent) {
+        return res.status(403).json({
+          success: false,
+          error: 'Mode masuk SSO Ujian hanya tersedia untuk akun Siswa aktif sekolah ini.',
+        });
+      }
+      const profile = callerCtx.profile || {};
+      const pool = getDbPool();
 
       // Check if student also has a generated exam card credential (for room/seat mapping)
       const [credRows] = await pool.query<RowDataPacket[]>(
@@ -1259,15 +1245,19 @@ export function createCbtRouter(): Router {
 
       const pool = getDbPool();
       const [roomRows] = await pool.query<RowDataPacket[]>(
-        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'exam_rooms'`
+        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'exam_rooms' AND tenant_id = ?`,
+        [ctx.tenantId]
       );
       const [userRows] = await pool.query<RowDataPacket[]>(
-        `SELECT doc_id, data FROM app_documents WHERE collection_path = 'users'`
+        `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+        [ctx.tenantId]
       );
 
       const userPhotoMap = new Map<string, { photoUrl: string; nisn: string; className: string }>();
       for (const ur of userRows) {
         const u = safeJsonParse<Record<string, any>>(ur.data, {});
+        const docTenant = sanitizeStrictTenantId(u.tenantId || ur.tenant_id || '');
+        if (docTenant && docTenant !== ctx.tenantId) continue;
         const uid = String(u.uid || ur.doc_id);
         userPhotoMap.set(uid, {
           photoUrl: String(u.photoUrl || u.photoURL || u.avatarUrl || ''),
@@ -1279,8 +1269,8 @@ export function createCbtRouter(): Router {
       const tenantRooms: Array<{ id: string; name: string; students: any[] }> = [];
       for (const rr of roomRows) {
         const d = safeJsonParse<Record<string, any>>(rr.data, {});
-        const docTenant = String(d.tenantId || rr.tenant_id || '');
-        if (docTenant && docTenant !== 'default' && docTenant !== ctx.tenantId) continue;
+        const docTenant = sanitizeStrictTenantId(d.tenantId || rr.tenant_id || '');
+        if (docTenant && docTenant !== ctx.tenantId) continue;
         tenantRooms.push({
           id: String(d.id || rr.doc_id),
           name: String(d.name || 'Ruang Ujian'),
@@ -1737,7 +1727,7 @@ export function createCbtRouter(): Router {
         actorUid: ctx.user.uid,
         actorName: ctx.user.displayName || ctx.user.email || ctx.user.uid,
         action: 'CBT_TOKEN_ROTATED',
-        detail: `Token sesi "${sess.title}" diputar menjadi ${nextToken} oleh ${capabilities.effectiveExamRoleLabel}.`,
+        detail: `Token sesi "${sess.title}" diputar oleh ${capabilities.effectiveExamRoleLabel} (nilai token dirahasiakan dari log).`,
       });
 
       return res.json({

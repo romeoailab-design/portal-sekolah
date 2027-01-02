@@ -22,6 +22,7 @@ import {
 import { safeParseMetadata } from '../src/domains/academic/lmsAssignmentUtils';
 import { dispatchNotificationsToUsers } from './pushService';
 import { PRINCIPAL_EXECUTIVE_ROLE_SET } from '../src/foundation/security/executiveRbac';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 
 // Enterprise Separation of Duties:
 // Pure School Admin (`super_admin`) is intentionally EXCLUDED from executive Principal analytics.
@@ -64,55 +65,19 @@ async function canAccessPrincipalAnalytics(
   email: string,
   tenantId: string
 ): Promise<boolean> {
-  const pool = getDbPool();
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [uid]
-  );
-
-  if (userRows.length > 0) {
-    try {
-      const profile = JSON.parse(userRows[0].data);
-      const roles = [
-        String(profile.role || ''),
-        ...(Array.isArray(profile.additionalRoles) ? profile.additionalRoles.map(String) : []),
-      ];
-      const userTenantId = String(profile.tenantId || '');
-      if ((!userTenantId || userTenantId === tenantId) && roles.some((r) => EXECUTIVE_ROLES.has(r))) {
-        return true;
-      }
-    } catch {
-      // ignore malformed user JSON
+  const cleanTenant = sanitizeStrictTenantId(tenantId);
+  if (!cleanTenant) return false;
+  const ctx = await resolveVerifiedCallerContext(
+    { uid, email },
+    {
+      requestedTenantId: cleanTenant,
+      requireTenant: true,
+      allowPlatformCrossTenant: false,
     }
-  }
-
-  const [membershipRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
   );
-  for (const row of membershipRows) {
-    try {
-      const m = JSON.parse(row.data);
-      if (
-        (m.userId === uid || (email && m.email === email)) &&
-        m.tenantId === tenantId &&
-        m.status !== 'suspended' &&
-        m.status !== 'disabled'
-      ) {
-        const mRoles = [
-          String(m.role || ''),
-          ...(Array.isArray(m.additionalRoles) ? m.additionalRoles.map(String) : []),
-          ...(Array.isArray(m.roles) ? m.roles.map(String) : []),
-        ];
-        if (mRoles.some((r) => EXECUTIVE_ROLES.has(r))) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return false;
+  if (!ctx.ok) return false;
+  // Zero-Trust Separation of Duties: ONLY explicit Kepala Sekolah (`admin` / `principal`) in this tenant
+  return ctx.isPrincipal;
 }
 
 function extractCalendarEvents(curriculumDocs: any[], tenantId: string): any[] {
@@ -175,9 +140,7 @@ function extractSchoolName(
 }
 
 function extractKktpDefault(curriculumKbDocs: any[], tenantId: string): number {
-  const kb =
-    curriculumKbDocs.find((d) => d && (d.id === tenantId || d.tenantId === tenantId)) ||
-    curriculumKbDocs.find((d) => d && (!d.tenantId || tenantId === 'default'));
+  const kb = curriculumKbDocs.find((d) => d && (d.id === tenantId || d.tenantId === tenantId));
   const val = Number(kb?.defaultKktp);
   return Number.isFinite(val) && val >= 50 && val <= 100 ? val : 75;
 }
@@ -194,8 +157,8 @@ async function computeTenantExecutiveSnapshot(
   const pool = getDbPool();
   const placeholders = ANALYTICS_COLLECTIONS.map(() => '?').join(', ');
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT collection_path, doc_id, data FROM app_documents WHERE collection_path IN (${placeholders})`,
-    [...ANALYTICS_COLLECTIONS]
+    `SELECT collection_path, doc_id, tenant_id, data FROM app_documents WHERE collection_path IN (${placeholders}) AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [...ANALYTICS_COLLECTIONS, tenantId]
   );
 
   const byCollection: Record<string, any[]> = {};
@@ -209,6 +172,8 @@ async function computeTenantExecutiveSnapshot(
     try {
       const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
       if (parsed && typeof parsed === 'object') {
+        const docTenant = sanitizeStrictTenantId(parsed.tenantId || row.tenant_id || '');
+        if (docTenant && docTenant !== tenantId) continue;
         byCollection[col].push({
           id: row.doc_id,
           ...parsed,

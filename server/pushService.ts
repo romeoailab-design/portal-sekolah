@@ -10,6 +10,32 @@ import {
   resolveDeliveryAudioMode,
   resolveUniqueRecipientIds,
 } from './notificationUtils';
+import {
+  isAccountDisabledStatus,
+  isMembershipActiveStatus,
+  sanitizeStrictTenantId,
+} from './securityContext';
+
+const SAFE_PUSH_DEEPLINK_PREFIXES = ['/app', '/ujian', '/ppdb', '/login'];
+
+export function sanitizePushDeepLink(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (
+    !s ||
+    !s.startsWith('/') ||
+    s.startsWith('//') ||
+    s.includes('\\') ||
+    /[\u0000-\u001f\u007f]/.test(s) ||
+    s.startsWith('/api/') ||
+    s.startsWith('/uploads/')
+  ) {
+    return '/app';
+  }
+  const allowed = SAFE_PUSH_DEEPLINK_PREFIXES.some(
+    (p) => s === p || s.startsWith(`${p}/`) || s.startsWith(`${p}?`) || s.startsWith(`${p}#`)
+  );
+  return allowed ? s.slice(0, 240) : '/app';
+}
 
 interface ServiceAccountCreds {
   project_id: string;
@@ -164,20 +190,59 @@ export interface DispatchNotificationParams {
 export async function dispatchNotificationsToUsers(
   params: DispatchNotificationParams,
 ): Promise<{ savedCount: number; fcmSentCount: number; fcmConfigured: boolean }> {
-  const recipients = resolveUniqueRecipientIds(params.userIds, params.excludeUserId);
-  if (recipients.length === 0) {
+  const rawRecipients = resolveUniqueRecipientIds(params.userIds, params.excludeUserId).slice(0, 500);
+  if (rawRecipients.length === 0) {
     return { savedCount: 0, fcmSentCount: 0, fcmConfigured: isFcmConfigured() };
   }
 
   const pool = getDbPool();
-  const tenantId = String(params.tenantId || 'default').trim() || 'default';
+  const tenantId = sanitizeStrictTenantId(params.tenantId || '') || 'default';
   const tier: NotificationChannelTier = params.tier === 'urgent' ? 'urgent' : 'soft';
   const cleanTitle = String(params.title || 'Notifikasi Sekolah').trim().slice(0, 240);
   const cleanBody = String(params.body || '').trim().slice(0, 1000);
   const cleanCategory = String(params.category || 'system').trim().slice(0, 48);
-  const cleanDeepLink = String(params.deepLink || '/app').trim().slice(0, 240);
+  const cleanDeepLink = sanitizePushDeepLink(params.deepLink);
   const dataJson = params.data ? JSON.stringify(params.data) : null;
   const now = Date.now();
+
+  // Enforce recipient tenant membership isolation when dispatching within a specific tenant
+  let recipients = rawRecipients;
+  if (tenantId && tenantId !== 'default' && tenantId !== 'platform') {
+    const allowedInTenant = new Set<string>();
+    const [uRows] = await pool.query<RowDataPacket[]>(
+      `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+      [tenantId],
+    );
+    for (const r of uRows) {
+      try {
+        const u = JSON.parse(r.data);
+        if (isAccountDisabledStatus(u?.status)) continue;
+        const uTenant = sanitizeStrictTenantId(u?.tenantId || r.tenant_id || '');
+        if (!uTenant || uTenant === tenantId) {
+          allowedInTenant.add(String(u?.uid || r.doc_id));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const [mRows] = await pool.query<RowDataPacket[]>(
+      `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships' AND tenant_id = ?`,
+      [tenantId],
+    );
+    for (const r of mRows) {
+      try {
+        const m = JSON.parse(r.data);
+        if (!isMembershipActiveStatus(m?.status)) continue;
+        if (m?.userId) allowedInTenant.add(String(m.userId));
+      } catch {
+        // ignore
+      }
+    }
+    recipients = rawRecipients.filter((uid) => allowedInTenant.has(uid));
+    if (recipients.length === 0) {
+      return { savedCount: 0, fcmSentCount: 0, fcmConfigured: isFcmConfigured() };
+    }
+  }
 
   let savedCount = 0;
   let fcmSentCount = 0;
@@ -255,19 +320,23 @@ export async function findTenantUserIdsByRoles(
   tenantId: string | null | undefined,
   roles: string[],
 ): Promise<string[]> {
+  const cleanTenant = sanitizeStrictTenantId(tenantId || '');
+  if (!cleanTenant || cleanTenant === 'default') return [];
   const pool = getDbPool();
   const wanted = new Set(roles.map((r) => r.toLowerCase()));
   const matched = new Set<string>();
 
   const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users'`,
+    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'users' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [cleanTenant],
   );
 
   for (const r of userRows) {
     try {
       const u = JSON.parse(r.data);
-      const docTenant = u.tenantId || r.tenant_id || '';
-      if (tenantId && tenantId !== 'default' && docTenant && docTenant !== tenantId) continue;
+      if (isAccountDisabledStatus(u?.status)) continue;
+      const docTenant = sanitizeStrictTenantId(u.tenantId || r.tenant_id || '');
+      if (docTenant && docTenant !== cleanTenant) continue;
       const userRoles = [
         u.role,
         ...(Array.isArray(u.roles) ? u.roles : []),
@@ -292,9 +361,12 @@ export async function findPiketTeacherIdsForDay(
   tenantId: string | null | undefined,
   dayIndex?: number,
 ): Promise<string[]> {
+  const cleanTenant = sanitizeStrictTenantId(tenantId || '');
+  if (!cleanTenant || cleanTenant === 'default') return [];
   const pool = getDbPool();
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'curriculum_data'`,
+    `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'curriculum_data' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [cleanTenant],
   );
 
   const exactDayIds = new Set<string>();
@@ -304,8 +376,8 @@ export async function findPiketTeacherIdsForDay(
     if (String(r.doc_id || '').startsWith('academic_calendar')) continue;
     try {
       const d = JSON.parse(r.data);
-      const docTenant = d.tenantId || r.tenant_id || '';
-      if (tenantId && tenantId !== 'default' && docTenant && docTenant !== tenantId) continue;
+      const docTenant = sanitizeStrictTenantId(d.tenantId || r.tenant_id || '');
+      if (docTenant && docTenant !== cleanTenant) continue;
       if (!Array.isArray(d.piketTeachers)) continue;
       for (const p of d.piketTeachers) {
         const tid = String(p?.teacherId || '').trim();
@@ -400,17 +472,21 @@ export async function handleDocumentWriteNotificationTrigger(params: {
       return;
     }
 
-    // 0c. All recipients completed follow-up -> Notify KS & TU
+    // 0c. All recipients completed follow-up -> Notify KS only for RAHASIA letters; KS & TU for non-RAHASIA
     if (prevStatus !== 'SELESAI' && nextStatus === 'SELESAI') {
-      const ksAndTuIds = await findTenantUserIdsByRoles(tenantId, ['admin', 'tu']);
+      const isSecret = String(finalData?.confidentiality || '').toUpperCase() === 'RAHASIA';
+      const notifyRoles = isSecret ? ['admin', 'principal'] : ['admin', 'principal', 'tu'];
+      const targetIds = await findTenantUserIdsByRoles(tenantId, notifyRoles);
       await dispatchNotificationsToUsers({
         tenantId,
-        userIds: ksAndTuIds,
+        userIds: targetIds,
         excludeUserId: actorUid,
         category: 'disposition',
         tier: 'soft',
         title: `Disposisi Selesai (${agendaNo})`,
-        body: `Tindak lanjut surat dari ${sender} perihal "${subject}" telah diselesaikan oleh penerima disposisi.`,
+        body: isSecret
+          ? `Tindak lanjut disposisi surat rahasia (${agendaNo}) telah diselesaikan oleh penerima disposisi.`
+          : `Tindak lanjut surat dari ${sender} perihal "${subject}" telah diselesaikan oleh penerima disposisi.`,
         deepLink: '/app',
         data: { eventType: 'incoming_letter_completed', docId: params.docId },
       });
@@ -561,14 +637,12 @@ export async function handleDocumentWriteNotificationTrigger(params: {
     return;
   }
 
-  // 4. Feedback & Refleksi Siswa (`lesson_reflections` & `student_consultations`)
+  // 4. Feedback & Refleksi Siswa (`lesson_reflections`): strictly preserve student anonymity!
   if (collectionPath === 'lesson_reflections' && (action === 'create' || !previousData)) {
     const teacherId = String(finalData?.teacherId || '').trim();
     if (!teacherId) return;
-    const studentName = String(finalData?.studentName || 'Siswa');
     const subj = String(finalData?.subject || 'Pelajaran');
     const cls = String(finalData?.className || '');
-    const note = String(finalData?.note || finalData?.comment || '').trim();
 
     await dispatchNotificationsToUsers({
       tenantId,
@@ -576,12 +650,10 @@ export async function handleDocumentWriteNotificationTrigger(params: {
       excludeUserId: actorUid,
       category: 'feedback',
       tier: 'soft',
-      title: `Feedback Siswa — ${subj}${cls ? ` (${cls})` : ''}`,
-      body: note
-        ? `${studentName}: "${note.slice(0, 120)}"`
-        : `${studentName} mengirimkan refleksi pemahaman pelajaran ${subj}.`,
+      title: `Refleksi Siswa Baru — ${subj}${cls ? ` (${cls})` : ''}`,
+      body: `Siswa (Anonim) mengirimkan refleksi pemahaman pelajaran ${subj}. Buka panel Evaluasi Sesi untuk melihat ringkasan.`,
       deepLink: '/app',
-      data: { eventType: 'student_reflection', docId: params.docId },
+      data: { eventType: 'student_reflection' },
     });
     return;
   }

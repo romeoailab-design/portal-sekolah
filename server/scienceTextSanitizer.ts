@@ -49,8 +49,9 @@ export function sanitizeScienceText(input: string): string {
     '\\t'
   );
 
-  // 5. Repair newline (\n) eaten ONLY inside inline `$...$` math blocks when immediately before \n-commands (\neq, \ne, \nabla, \nu, \not, \notin, \ni, \neg, \nexists, \nleq, \ngeq)
-  text = text.replace(/\$([^$\n]*\n[^$]*)\$/g, (_full, inner: string) => {
+  // 5. Repair newline (\n) eaten ONLY inside inline `$...$` math blocks when immediately before \n-commands (linear-time O(n))
+  text = text.replace(/\$([^$]+)\$/g, (full, inner: string) => {
+    if (!inner.includes('\n')) return full;
     const fixedInner = inner.replace(
       /\n(?=(?:eq|e(?:\s|[^a-zA-Z]|$)|abla|u(?:\s|[^a-zA-Z]|$)|ot(?:in)?|i(?:\s|[^a-zA-Z]|$)|eg|exists|leq|geq))/g,
       '\\n'
@@ -61,8 +62,9 @@ export function sanitizeScienceText(input: string): string {
   // 6. Collapse accidental double-backslash before known LaTeX commands (`\\frac` -> `\frac`, `\\ce{` -> `\ce{`)
   text = text.replace(OVER_ESCAPED_LATEX_RE, '\\');
 
-  // 7. Normalize accidental spaces right inside inline math delimiters (`$ x + y $` -> `$x + y$`)
-  text = text.replace(/(?<!\\)\$(?!\$)\s+([^$\n]+?)\s+(?<!\\)\$(?!\$)/g, (match, inner: string) => {
+  // 7. Normalize accidental spaces right inside inline math delimiters (`$ x + y $` -> `$x + y$`) in strict O(n) time
+  text = text.replace(/(?<!\\)\$(?!\$)([^$\n]+)(?<!\\)\$(?!\$)/g, (match, inner: string) => {
+    if (!/^\s|\s$/.test(inner)) return match;
     const trimmed = inner.trim();
     if (!trimmed) return match;
     const looksLikeMath = /[\\=^_+\-*/<>]|[a-zA-Z]/.test(trimmed) || /^\d[\d.,{}]*$/.test(trimmed);

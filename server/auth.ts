@@ -9,6 +9,14 @@ import {
   evaluateZeroHistoryDeleteEligibility,
   type OperationalTraceItem,
 } from '../src/domains/admin/zeroHistoryUserDeleteUtils';
+import { hasPrincipalRole } from '../src/foundation/security/executiveRbac';
+import {
+  collectNormalizedRolesFromDoc,
+  isAccountDisabledStatus,
+  isPlatformRole,
+  resolveConfiguredSecret,
+  resolveVerifiedCallerContext,
+} from './securityContext';
 
 export interface SessionUser {
   uid: string;
@@ -16,6 +24,7 @@ export interface SessionUser {
   displayName: string;
   photoURL: string;
   emailVerified: boolean;
+  iat?: number;
 }
 
 const SESSION_COOKIE_NAME = 'portal_session';
@@ -144,55 +153,53 @@ async function loadUserProfileDoc(uid: string): Promise<Record<string, any> | nu
   }
 }
 
-async function resolveCallerRolesAndTenants(session: SessionUser): Promise<{
+async function resolveCallerRolesAndTenants(
+  session: SessionUser,
+  requestedTenantId?: string
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
   roles: Set<string>;
   tenantIds: Set<string>;
   isPlatformStaff: boolean;
+  isPrincipal: boolean;
+  isSuperAdmin: boolean;
   canManagePasswords: boolean;
 }> {
-  const pool = getDbPool();
-  const profile = await loadUserProfileDoc(session.uid);
-  const roles = new Set<string>();
-  const tenantIds = new Set<string>();
-
-  if (profile?.role) roles.add(String(profile.role));
-  if (Array.isArray(profile?.additionalRoles)) profile.additionalRoles.forEach((r: any) => r && roles.add(String(r)));
-  if (Array.isArray(profile?.roles)) profile.roles.forEach((r: any) => r && roles.add(String(r)));
-  if (profile?.tenantId) tenantIds.add(String(profile.tenantId));
-
-  const [memRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  for (const row of memRows) {
-    try {
-      const m = JSON.parse(row.data);
-      if (
-        (m.userId === session.uid || String(m.email || '').toLowerCase() === session.email.toLowerCase()) &&
-        m.status !== 'suspended' &&
-        m.status !== 'disabled'
-      ) {
-        if (m.tenantId) tenantIds.add(String(m.tenantId));
-        if (m.role) roles.add(String(m.role));
-        if (Array.isArray(m.roles)) m.roles.forEach((r: any) => r && roles.add(String(r)));
-      }
-    } catch {
-      // ignore
-    }
+  const ctx = await resolveVerifiedCallerContext(session, {
+    requestedTenantId,
+    requireTenant: false,
+  });
+  if (!ctx.ok) {
+    return {
+      ok: false,
+      status: ctx.status,
+      error: ctx.error,
+      roles: new Set(),
+      tenantIds: new Set(),
+      isPlatformStaff: false,
+      isPrincipal: false,
+      isSuperAdmin: false,
+      canManagePasswords: false,
+    };
   }
-
-  const isPlatformStaff = roles.has('platform_admin') || roles.has('platform_engineer');
   const canManagePasswords =
-    isPlatformStaff || roles.has('super_admin') || roles.has('school_admin') || roles.has('admin') || roles.has('tu');
+    ctx.isPlatformStaff || ctx.isSuperAdmin || ctx.isPrincipal || ctx.roles.has('tu');
 
-  return { roles, tenantIds, isPlatformStaff, canManagePasswords };
+  return {
+    ok: true,
+    roles: ctx.roles,
+    tenantIds: ctx.authorizedTenantIds,
+    isPlatformStaff: ctx.isPlatformStaff,
+    isPrincipal: ctx.isPrincipal,
+    isSuperAdmin: ctx.isSuperAdmin,
+    canManagePasswords,
+  };
 }
 
 function getJwtSecret(): string {
-  const secret = process.env.JWT_SECRET;
-  if (!secret && process.env.NODE_ENV === 'production') {
-    console.warn('[auth] WARNING: JWT_SECRET is not set in production environment!');
-  }
-  return secret || 'dev-portal-sekolah-jwt-secret-change-me';
+  return resolveConfiguredSecret(['JWT_SECRET'], 'JWT_SECRET');
 }
 
 export function getSessionUser(req: Request): SessionUser | null {
@@ -200,7 +207,7 @@ export function getSessionUser(req: Request): SessionUser | null {
   if (!token || typeof token !== 'string') return null;
 
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as SessionUser;
+    const decoded = jwt.verify(token, getJwtSecret()) as SessionUser & { iat?: number };
     if (!decoded || !decoded.uid || !decoded.email) return null;
     return {
       uid: decoded.uid,
@@ -208,6 +215,7 @@ export function getSessionUser(req: Request): SessionUser | null {
       displayName: decoded.displayName || '',
       photoURL: decoded.photoURL || '',
       emailVerified: true,
+      iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
     };
   } catch {
     return null;
@@ -255,6 +263,10 @@ async function verifyGoogleCredentials(params: {
     )
   );
 
+  if (allowedClientIds.length === 0 && process.env.NODE_ENV === 'production') {
+    throw new Error('GOOGLE_CLIENT_ID belum dikonfigurasi pada server produksi.');
+  }
+
   if (params.credential) {
     const oauthClient = new OAuth2Client(allowedClientIds[0] || undefined);
     const ticket = await oauthClient.verifyIdToken({
@@ -274,7 +286,7 @@ async function verifyGoogleCredentials(params: {
   }
 
   if (params.accessToken) {
-    // Verify token audience if GOOGLE_CLIENT_ID / VITE_GOOGLE_CLIENT_ID is configured
+    // Verify token audience strictly whenever GOOGLE_CLIENT_ID / VITE_GOOGLE_CLIENT_ID is configured
     if (allowedClientIds.length > 0) {
       const infoRes = await fetch(
         `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(params.accessToken)}`
@@ -286,7 +298,7 @@ async function verifyGoogleCredentials(params: {
       const matchesAllowed = allowedClientIds.some(
         (cid) => tokenInfo.aud === cid || tokenInfo.azp === cid
       );
-      if ((tokenInfo.aud || tokenInfo.azp) && !matchesAllowed) {
+      if (!matchesAllowed) {
         throw new Error('Token Google bukan milik aplikasi ini');
       }
     }
@@ -363,6 +375,14 @@ async function resolveOrCreateAuthUser(googleUser: {
   // 3. Fallback to Google sub for brand-new users
   if (!resolvedUid) {
     resolvedUid = googleUser.sub;
+  }
+
+  // 3b. Block suspended / blocked / disabled accounts from logging in via Google OAuth
+  const existingProfile = await loadUserProfileDoc(resolvedUid);
+  if (existingProfile && isAccountDisabledStatus(existingProfile.status)) {
+    const err: any = new Error('Akun Anda sedang dinonaktifkan. Silakan hubungi Admin Sekolah.');
+    err.httpStatus = 403;
+    throw err;
   }
 
   // 4. Upsert into auth_users
@@ -458,9 +478,21 @@ async function resolveOrCreateAuthUser(googleUser: {
 export function createAuthRouter(): Router {
   const router = Router();
 
-  router.get('/me', (req: Request, res: Response) => {
+  router.get('/me', async (req: Request, res: Response) => {
     const user = getSessionUser(req);
-    res.json({ success: true, user });
+    if (!user) {
+      return res.json({ success: true, user: null });
+    }
+    try {
+      const ctx = await resolveVerifiedCallerContext(user, { requireTenant: false });
+      if (!ctx.ok) {
+        clearSessionCookie(res);
+        return res.json({ success: true, user: null, code: ctx.code });
+      }
+    } catch {
+      // Non-fatal DB hiccup falls back to session user
+    }
+    return res.json({ success: true, user });
   });
 
   router.post('/google', async (req: Request, res: Response) => {
@@ -472,7 +504,8 @@ export function createAuthRouter(): Router {
       res.json({ success: true, user: sessionUser });
     } catch (error: any) {
       console.error('[auth/google] Error:', error);
-      res.status(401).json({
+      const status = typeof error?.httpStatus === 'number' ? error.httpStatus : 401;
+      res.status(status).json({
         success: false,
         error: error?.message || 'Gagal autentikasi dengan Google',
       });
@@ -772,19 +805,11 @@ export function createAuthRouter(): Router {
     }
   });
 
-  // ADMIN / TU: Set or reset a school user's password (Strict RBAC + Anti-Escalation + Alumni Guard)
+  // ADMIN / TU: Set or reset a school user's password (Strict RBAC + Anti-Escalation + SoD + Tenant Lock + Alumni Guard)
   router.post('/admin/set-user-password', async (req: Request, res: Response) => {
     try {
       const session = getSessionUser(req);
       if (!session) return res.status(401).json({ success: false, error: 'Autentikasi diperlukan.' });
-
-      const caller = await resolveCallerRolesAndTenants(session);
-      if (!caller.canManagePasswords) {
-        return res.status(403).json({
-          success: false,
-          error: 'Akses ditolak (RBAC): Hanya Admin Sekolah atau Tata Usaha yang dapat mengatur password pengguna.',
-        });
-      }
 
       const { targetUid, newPassword, username, mustChangePassword } = req.body || {};
       const cleanUid = String(targetUid || '').trim();
@@ -798,13 +823,54 @@ export function createAuthRouter(): Router {
         return res.status(404).json({ success: false, error: 'Profil pengguna target tidak ditemukan.' });
       }
 
-      // Anti-escalation: non-platform admin CANNOT touch platform staff accounts
-      const targetRoles = new Set<string>([
-        String(targetProfile.role || ''),
-        ...(Array.isArray(targetProfile.additionalRoles) ? targetProfile.additionalRoles.map(String) : []),
-      ]);
-      const targetIsPlatform =
-        targetRoles.has('platform_admin') || targetRoles.has('platform_engineer') || targetRoles.has('platform_support');
+      const targetTenantId = String(targetProfile.tenantId || '').trim();
+      const caller = await resolveCallerRolesAndTenants(session, targetTenantId || undefined);
+      if (!caller.ok) {
+        return res.status(caller.status || 403).json({
+          success: false,
+          error: caller.error || 'Akses ditolak.',
+        });
+      }
+      if (!caller.canManagePasswords) {
+        return res.status(403).json({
+          success: false,
+          error: 'Akses ditolak (RBAC): Hanya Admin Sekolah atau Tata Usaha yang dapat mengatur password pengguna di sekolah ini.',
+        });
+      }
+
+      // Fail-closed tenant isolation for non-platform admins
+      if (!caller.isPlatformStaff) {
+        if (!targetTenantId || !caller.tenantIds.has(targetTenantId)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Akses ditolak (RBAC): Pengguna target bukan anggota sekolah Anda.',
+          });
+        }
+      }
+
+      // Collect complete target roles across users profile and all tenant_memberships
+      const pool = getDbPool();
+      const targetRoles = new Set<string>(collectNormalizedRolesFromDoc(targetProfile));
+      const [targetMemRows] = await pool.query<RowDataPacket[]>(
+        `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
+      );
+      const targetEmailLower = String(targetProfile.email || '').trim().toLowerCase();
+      for (const mr of targetMemRows) {
+        try {
+          const m = JSON.parse(mr.data);
+          const matchesTarget =
+            String(m.userId || '').trim() === cleanUid ||
+            (!m.userId && targetEmailLower && String(m.email || '').trim().toLowerCase() === targetEmailLower);
+          if (matchesTarget) {
+            collectNormalizedRolesFromDoc(m).forEach((r) => targetRoles.add(r));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Anti-escalation 1: non-platform admin CANNOT reset platform staff passwords
+      const targetIsPlatform = Array.from(targetRoles).some((r) => isPlatformRole(r));
       if (targetIsPlatform && !caller.isPlatformStaff) {
         return res.status(403).json({
           success: false,
@@ -812,11 +878,21 @@ export function createAuthRouter(): Router {
         });
       }
 
-      // Tenant isolation check for non-platform admins
-      if (!caller.isPlatformStaff && targetProfile.tenantId && caller.tenantIds.size > 0 && !caller.tenantIds.has(String(targetProfile.tenantId))) {
+      // Anti-escalation 2 (Separation of Duties): non-Principal (including pure super_admin & TU) CANNOT reset Kepala Sekolah password
+      const targetIsPrincipal = hasPrincipalRole(targetRoles);
+      if (targetIsPrincipal && !caller.isPrincipal && !caller.isPlatformStaff) {
         return res.status(403).json({
           success: false,
-          error: 'Akses ditolak (RBAC): Pengguna target bukan anggota sekolah Anda.',
+          error: 'Akses ditolak (Pemisahan Wewenang): Hanya Kepala Sekolah atau Platform Admin yang dapat mengatur ulang password akun Kepala Sekolah.',
+        });
+      }
+
+      // Anti-escalation 3: TU CANNOT reset Admin Sekolah (super_admin / school_admin) passwords
+      const targetIsSchoolAdmin = targetRoles.has('super_admin') || targetRoles.has('school_admin');
+      if (targetIsSchoolAdmin && !caller.isSuperAdmin && !caller.isPrincipal && !caller.isPlatformStaff) {
+        return res.status(403).json({
+          success: false,
+          error: 'Akses ditolak (RBAC): Tata Usaha tidak berwenang mengubah password akun Admin Sekolah.',
         });
       }
 
@@ -830,7 +906,6 @@ export function createAuthRouter(): Router {
         });
       }
 
-      const pool = getDbPool();
       const hashed = hashPassword(nextPass);
       const now = Date.now();
       const cleanUsername = String(username || targetProfile.nisn || targetProfile.nis || '').trim() || null;
@@ -894,15 +969,17 @@ export function createAuthRouter(): Router {
     requestedTenantId?: string
   ) {
     const pool = getDbPool();
-    const caller = await resolveCallerRolesAndTenants(session);
     const targetUser = await loadUserProfileDoc(targetUid);
     const targetEmailLower = String(targetUser?.email || '').trim().toLowerCase();
 
-    const scopedTenantId =
+    const rawScopedTenant =
       String(requestedTenantId || '').trim() ||
-      String(targetUser?.tenantId || '').trim() ||
+      String(targetUser?.tenantId || '').trim();
+    const caller = await resolveCallerRolesAndTenants(session, rawScopedTenant || undefined);
+    const scopedTenantId =
+      rawScopedTenant ||
       Array.from(caller.tenantIds)[0] ||
-      'default';
+      '';
 
     // Load memberships & users for admin-count and multi-tenant safety checks
     const [[memRows], [userRows]] = await Promise.all([

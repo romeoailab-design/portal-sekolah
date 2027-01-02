@@ -21,6 +21,7 @@ import {
   buildShortParentMonthlyMessage,
   formatMonthLabelId,
 } from './parentMonthlyWaJob';
+import { resolveVerifiedCallerContext } from './securityContext';
 
 /**
  * Corporate Admin Sekolah BYOK Integrations Router (/api/tenant-integrations)
@@ -94,55 +95,20 @@ async function authorizeTenantIntegrationAdmin(
     }
   }
 
-  const allRoles = new Set([primaryRole, ...additionalRoles].filter(Boolean));
-  if (allRoles.has('platform_admin') || allRoles.has('platform_engineer')) {
+  const ctx = await resolveVerifiedCallerContext(session, {
+    poolOrConn: pool,
+    requestedTenantId: tenantId,
+    requireTenant: true,
+  });
+  if (!ctx.ok) {
     return {
-      ok: true,
-      actorUid: session.uid,
-      actorEmail: session.email,
-      actorName,
-      schoolName: tenantData.name || tenantId,
+      ok: false,
+      status: ctx.status || 403,
+      error: ctx.error || 'Akses ditolak.',
     };
   }
 
-  const [membershipRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-
-  let isTenantSuperAdmin = false;
-  for (const row of membershipRows) {
-    try {
-      const m = JSON.parse(row.data);
-      if (
-        (m.userId === session.uid || m.email === session.email) &&
-        m.tenantId === tenantId &&
-        m.status !== 'suspended' &&
-        m.status !== 'disabled'
-      ) {
-        const mRoles = new Set([
-          String(m.role || ''),
-          ...(Array.isArray(m.roles) ? m.roles.map(String) : []),
-          ...(Array.isArray(m.additionalRoles) ? m.additionalRoles.map(String) : []),
-        ]);
-        if (mRoles.has('super_admin') || allRoles.has('super_admin')) {
-          isTenantSuperAdmin = true;
-          break;
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (
-    !isTenantSuperAdmin &&
-    allRoles.has('super_admin') &&
-    (userTenantId === tenantId || (!userTenantId && isPrimaryTenant))
-  ) {
-    isTenantSuperAdmin = true;
-  }
-
-  if (!isTenantSuperAdmin) {
+  if (!ctx.isPlatformStaff && !ctx.isSuperAdmin) {
     return {
       ok: false,
       status: 403,
@@ -154,7 +120,7 @@ async function authorizeTenantIntegrationAdmin(
     ok: true,
     actorUid: session.uid,
     actorEmail: session.email,
-    actorName,
+    actorName: ctx.displayName,
     schoolName: tenantData.name || tenantId,
   };
 }
@@ -806,7 +772,7 @@ export function createTenantIntegrationsRouter(): Router {
 
   async function authorizePersonalAiUser(req: Request, rawTenantId: unknown) {
     const ctx = await resolveAuthenticatedTenant(req, rawTenantId);
-    if (!ctx.ok || !ctx.user || !ctx.tenantId) {
+    if (!ctx.ok || !ctx.user || !ctx.tenantId || !ctx.callerCtx) {
       return {
         ok: false as const,
         status: ctx.status || 401,
@@ -814,49 +780,7 @@ export function createTenantIntegrationsRouter(): Router {
       };
     }
 
-    const pool = getDbPool();
-    const [userRows] = await pool.query<RowDataPacket[]>(
-      `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-      [ctx.user.uid]
-    );
-    const roles = new Set<string>();
-    if (userRows.length > 0) {
-      try {
-        const profile = JSON.parse(userRows[0].data);
-        if (profile.role) roles.add(String(profile.role).toLowerCase());
-        if (Array.isArray(profile.additionalRoles)) {
-          profile.additionalRoles.forEach((r: any) => roles.add(String(r || '').toLowerCase()));
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    // Also include tenant membership roles for multi-tenant accounts
-    const [memberRows] = await pool.query<RowDataPacket[]>(
-      `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-    );
-    for (const r of memberRows) {
-      try {
-        const m = JSON.parse(r.data);
-        if (
-          (m.userId === ctx.user.uid || m.email === ctx.user.email) &&
-          m.tenantId === ctx.tenantId &&
-          m.status !== 'suspended' &&
-          m.status !== 'disabled'
-        ) {
-          if (m.role) roles.add(String(m.role).toLowerCase());
-          if (Array.isArray(m.roles)) m.roles.forEach((x: any) => roles.add(String(x || '').toLowerCase()));
-          if (Array.isArray(m.additionalRoles)) {
-            m.additionalRoles.forEach((x: any) => roles.add(String(x || '').toLowerCase()));
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const hasAllowedRole = Array.from(roles).some((r) => PERSONAL_AI_ALLOWED_ROLES.has(r));
+    const hasAllowedRole = Array.from(ctx.callerCtx.roles).some((r) => PERSONAL_AI_ALLOWED_ROLES.has(r));
     if (!hasAllowedRole) {
       return {
         ok: false as const,

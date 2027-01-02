@@ -5,6 +5,7 @@ import { getDbPool } from './db';
 import { invalidateCbtCache } from './cbtCache';
 import { callTenantAI, resolveAuthenticatedTenant } from './aiGateway';
 import { resolveCbtCapabilities } from '../src/domains/cbt/cbtAccessUtils';
+import { resolveVerifiedCallerContext } from './securityContext';
 import {
   buildCognitiveDifficultyCalibrationRule,
   evaluatePackageEquivalence,
@@ -92,42 +93,22 @@ async function resolveBankCaller(
   canReviewAll: boolean;
 }> {
   const pool = getDbPool();
-  const roles = new Set<string>();
-  const [uRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [uid]
-  );
-  if (uRows.length > 0) {
-    const u = safeJsonParse<Record<string, any>>(uRows[0].data, {});
-    if (u.role) roles.add(String(u.role));
-    if (Array.isArray(u.additionalRoles)) {
-      for (const r of u.additionalRoles) if (r) roles.add(String(r));
+  const ctx = await resolveVerifiedCallerContext(
+    { uid, email },
+    {
+      poolOrConn: pool,
+      requestedTenantId: tenantId,
+      requireTenant: true,
     }
-  }
-  const [mRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships' AND (tenant_id = ? OR tenant_id IS NULL)`,
-    [tenantId]
   );
-  for (const row of mRows) {
-    const m = safeJsonParse<Record<string, any>>(row.data, {});
-    if (
-      (m.userId === uid || (email && m.email === email)) &&
-      (!m.tenantId || m.tenantId === tenantId) &&
-      m.status !== 'suspended' &&
-      m.status !== 'disabled'
-    ) {
-      if (m.role) roles.add(String(m.role));
-      if (Array.isArray(m.roles)) for (const r of m.roles) if (r) roles.add(String(r));
-      if (Array.isArray(m.additionalRoles)) {
-        for (const r of m.additionalRoles) if (r) roles.add(String(r));
-      }
-    }
-  }
+  const roles = ctx.ok ? ctx.roles : new Set<string>();
 
-  const [delRows] = await pool.query<RowDataPacket[]>(
-    `SELECT delegation_level, is_active, expires_at FROM cbt_delegations WHERE tenant_id = ? AND user_uid = ? AND is_active = 1 LIMIT 1`,
-    [tenantId, uid]
-  );
+  const [delRows] = ctx.ok
+    ? await pool.query<RowDataPacket[]>(
+        `SELECT delegation_level, is_active, expires_at FROM cbt_delegations WHERE tenant_id = ? AND user_uid = ? AND is_active = 1 LIMIT 1`,
+        [tenantId, uid]
+      )
+    : ([[]] as unknown as [RowDataPacket[]]);
   const del =
     delRows.length > 0
       ? {

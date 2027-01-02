@@ -4,6 +4,11 @@ import { RowDataPacket } from 'mysql2';
 import { GoogleGenAI } from '@google/genai';
 import { getDbPool } from './db';
 import { getSessionUser, SessionUser } from './auth';
+import {
+  resolveConfiguredSecret,
+  resolveVerifiedCallerContext,
+  type VerifiedCallerSecurityContext,
+} from './securityContext';
 
 /**
  * Corporate Pure-BYOK AI & WhatsApp Gateway (AES-256-GCM Vault)
@@ -194,10 +199,10 @@ function isUserRateLimited(key: string, maxRequests: number, windowMs: number): 
 }
 
 function getEncryptionKey(): Buffer {
-  const secret =
-    process.env.INTEGRATION_ENCRYPTION_KEY ||
-    process.env.JWT_SECRET ||
-    'dev-portal-sekolah-jwt-secret-change-me';
+  const secret = resolveConfiguredSecret(
+    ['INTEGRATION_ENCRYPTION_KEY', 'JWT_SECRET'],
+    'INTEGRATION_ENCRYPTION_KEY / JWT_SECRET'
+  );
   return crypto.createHash('sha256').update(secret, 'utf8').digest();
 }
 
@@ -391,10 +396,11 @@ export interface ResolvedTenantContext {
   user?: SessionUser;
   tenantId?: string;
   tenantData?: Record<string, any>;
+  callerCtx?: VerifiedCallerSecurityContext;
 }
 
 /**
- * Resolves and verifies the authenticated user's active tenant.
+ * Resolves and verifies the authenticated user's active tenant (blocks suspended/revoked users and unenrolled visitors).
  */
 export async function resolveAuthenticatedTenant(
   req: Request,
@@ -411,55 +417,22 @@ export async function resolveAuthenticatedTenant(
   }
 
   const pool = getDbPool();
-  const requestedTenantId = sanitizeTenantId(explicitTenantId);
+  const callerCtx = await resolveVerifiedCallerContext(user, {
+    poolOrConn: pool,
+    requestedTenantId: explicitTenantId,
+    requireTenant: true,
+  });
 
-  // Load caller profile & memberships
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [user.uid]
-  );
-  const profile = userRows.length > 0 ? JSON.parse(userRows[0].data) : {};
-  const profileRoles = new Set([
-    String(profile.role || ''),
-    ...(Array.isArray(profile.additionalRoles) ? profile.additionalRoles.map(String) : []),
-  ]);
-  const isPlatformStaff =
-    profileRoles.has('platform_admin') ||
-    profileRoles.has('platform_engineer') ||
-    profileRoles.has('platform_support');
-
-  const [membershipRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships'`
-  );
-  const userTenantIds = new Set<string>();
-  if (profile.tenantId) userTenantIds.add(String(profile.tenantId));
-
-  for (const row of membershipRows) {
-    try {
-      const m = JSON.parse(row.data);
-      if (
-        (m.userId === user.uid || m.email === user.email) &&
-        m.tenantId &&
-        m.status !== 'suspended' &&
-        m.status !== 'disabled'
-      ) {
-        userTenantIds.add(String(m.tenantId));
-      }
-    } catch {
-      // ignore
-    }
+  if (!callerCtx.ok) {
+    return {
+      ok: false,
+      status: callerCtx.status || 403,
+      code: callerCtx.code || 'TENANT_ACCESS_DENIED',
+      error: callerCtx.error || 'Akses ditolak: Anda tidak terdaftar sebagai anggota sekolah ini.',
+    };
   }
 
-  const [tenantRows] = await pool.query<RowDataPacket[]>(
-    `SELECT doc_id, data, created_at FROM app_documents WHERE collection_path = 'tenants' ORDER BY created_at ASC`
-  );
-
-  let targetTenantId = requestedTenantId;
-  if (!targetTenantId) {
-    // Auto-resolve from user membership, or fallback to sole tenant
-    targetTenantId = Array.from(userTenantIds)[0] || (tenantRows.length === 1 ? tenantRows[0].doc_id : '');
-  }
-
+  const targetTenantId = callerCtx.tenantId;
   if (!targetTenantId) {
     return {
       ok: false,
@@ -469,8 +442,11 @@ export async function resolveAuthenticatedTenant(
     };
   }
 
-  const tenantRow = tenantRows.find((r) => r.doc_id === targetTenantId);
-  if (!tenantRow) {
+  const [tenantRows] = await pool.query<RowDataPacket[]>(
+    `SELECT doc_id, data FROM app_documents WHERE collection_path = 'tenants' AND doc_id = ? LIMIT 1`,
+    [targetTenantId]
+  );
+  if (tenantRows.length === 0) {
     return {
       ok: false,
       status: 404,
@@ -479,22 +455,7 @@ export async function resolveAuthenticatedTenant(
     };
   }
 
-  // Enforce membership for non-platform users (allow primary tenant legacy fallback if single tenant)
-  const isMember =
-    isPlatformStaff ||
-    userTenantIds.has(targetTenantId) ||
-    (userTenantIds.size === 0 && tenantRows.length === 1 && tenantRows[0].doc_id === targetTenantId);
-
-  if (!isMember) {
-    return {
-      ok: false,
-      status: 403,
-      code: 'TENANT_ACCESS_DENIED',
-      error: 'Akses ditolak: Anda tidak terdaftar sebagai anggota sekolah ini.',
-    };
-  }
-
-  const tenantData = JSON.parse(tenantRow.data);
+  const tenantData = JSON.parse(tenantRows[0].data);
   if (tenantData.status === 'SUSPENDED' || tenantData.status === 'ARCHIVED') {
     return {
       ok: false,
@@ -509,6 +470,7 @@ export async function resolveAuthenticatedTenant(
     user,
     tenantId: targetTenantId,
     tenantData,
+    callerCtx,
   };
 }
 
@@ -871,6 +833,27 @@ export async function sendTenantWhatsApp(
   const ctx = await resolveAuthenticatedTenant(req, options.tenantId);
   if (!ctx.ok || !ctx.user || !ctx.tenantId) {
     return { ok: false, status: ctx.status || 401, code: ctx.code, error: ctx.error };
+  }
+
+  // Enforce staff-only RBAC for official school WhatsApp gateway (students & parents cannot trigger /api/send-wa)
+  const c = ctx.callerCtx;
+  const canSendSchoolWa = Boolean(
+    c &&
+      (c.isPlatformStaff ||
+        c.isSchoolAdmin ||
+        c.isCurriculumManager ||
+        c.isTeacher ||
+        c.isTu ||
+        c.isBendahara ||
+        c.isAdmissionStaff)
+  );
+  if (!canSendSchoolWa) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'WA_STAFF_ONLY',
+      error: 'Akses ditolak (RBAC): Hanya guru dan staf sekolah berwenang yang dapat mengirim pesan WhatsApp resmi sekolah.',
+    };
   }
 
   if (isUserRateLimited(`wa:${ctx.tenantId}:${ctx.user.uid}`, 20, 10 * 60 * 1000)) {

@@ -57,7 +57,7 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '10mb', inflate: false }));
   app.use(cookieParser());
 
   // Initialize MySQL tables on startup
@@ -145,20 +145,27 @@ async function startServer() {
   });
 
   // Serve locally uploaded files (persisted in uploads/ on local disk or cPanel)
-  // Strictly disables JavaScript execution on uploaded HTML/SVG while keeping RPP/LKPD CSS, KaTeX fonts, and inline SVG intact.
+  // Strictly disables JavaScript execution on uploaded HTML/XHTML/SVG/XML (via resolved disk path, immune to %6c or index.html bypass)
+  // while keeping RPP/LKPD CSS, KaTeX fonts, and inline SVG intact.
   app.use(
     '/uploads',
-    (req, res, next) => {
+    (_req, res, next) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      if (/\.(html?|svg)$/i.test(req.path)) {
-        res.setHeader(
-          'Content-Security-Policy',
-          "default-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; img-src 'self' data: blob: https:; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self';"
-        );
-      }
       next();
     },
-    express.static(getUploadsRootDir())
+    express.static(getUploadsRootDir(), {
+      index: false,
+      dotfiles: 'deny',
+      setHeaders: (res, filePath) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (/\.(x?html?|svg|xml)$/i.test(filePath)) {
+          res.setHeader(
+            'Content-Security-Policy',
+            "default-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; img-src 'self' data: blob: https:; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self';"
+          );
+        }
+      },
+    })
   );
 
   // Core Local/cPanel APIs (replacing Firebase Auth, Firestore, and Storage)
@@ -812,8 +819,11 @@ Keluarkan HANYA JSON valid dengan format persis:
     });
   });
 
-  // Vite middleware for development; static dist serving for production (cPanel / Passenger)
-  if (process.env.NODE_ENV !== 'production') {
+  // Vite middleware ONLY for unbundled local development; bundled dist/server.cjs ALWAYS serves static dist safely
+  const isBundledServer = typeof __filename === 'string' && __filename.endsWith('.cjs');
+  const useViteDevMiddleware = !isBundledServer && process.env.NODE_ENV !== 'production';
+
+  if (useViteDevMiddleware) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -823,19 +833,27 @@ Keluarkan HANYA JSON valid dengan format persis:
   } else {
     const cwdDist = path.join(process.cwd(), 'dist');
     const distPath = fs.existsSync(path.join(cwdDist, 'index.html')) ? cwdDist : __dirname;
-    app.use(express.static(distPath));
+    // Never expose bundled server code or source maps from dist/
+    app.use((req, res, next) => {
+      if (/^\/server\.(c?js|mjs)(\.map)?$/i.test(req.path)) {
+        return res.status(404).end();
+      }
+      next();
+    });
+    app.use(express.static(distPath, { dotfiles: 'deny' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
+  const bindHost = process.env.HOST || (useViteDevMiddleware ? '127.0.0.1' : '0.0.0.0');
   if (typeof PORT === 'string' && isNaN(Number(PORT))) {
     app.listen(PORT, () => {
       console.log(`Server running on socket ${PORT}`);
     });
   } else {
-    app.listen(Number(PORT), '0.0.0.0', () => {
-      console.log(`Server running on http://localhost:${PORT}`);
+    app.listen(Number(PORT), bindHost, () => {
+      console.log(`Server running on http://${bindHost === '0.0.0.0' ? 'localhost' : bindHost}:${PORT}`);
     });
   }
 }

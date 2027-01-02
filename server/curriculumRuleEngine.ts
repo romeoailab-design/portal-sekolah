@@ -456,22 +456,39 @@ export async function computeAnnualPrecisionEffectiveJP(params: {
 }): Promise<AnnualPrecisionResult> {
   const pool = getDbPool();
 
-  // 1. Determine active academic year & both Ganjil + Genap date ranges
+  // 1. Determine active academic year & both Ganjil + Genap date ranges (tenant-scoped)
+  const cleanTid = String(params.tenantId || '').trim();
   const [[semRows], [yearRows]] = await Promise.all([
-    pool.query<RowDataPacket[]>(`SELECT data FROM app_documents WHERE collection_path = 'academic_semesters'`),
-    pool.query<RowDataPacket[]>(`SELECT data FROM app_documents WHERE collection_path = 'academic_years'`),
+    pool.query<RowDataPacket[]>(
+      `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'academic_semesters' AND (tenant_id = ? OR tenant_id IS NULL)`,
+      [cleanTid]
+    ),
+    pool.query<RowDataPacket[]>(
+      `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'academic_years' AND (tenant_id = ? OR tenant_id IS NULL)`,
+      [cleanTid]
+    ),
   ]);
 
   const years = yearRows
     .map((r) => {
-      try { return JSON.parse(r.data); } catch { return null; }
+      try {
+        const d = JSON.parse(r.data);
+        const dt = String(d?.tenantId || r.tenant_id || '').trim();
+        if (cleanTid && dt && dt !== cleanTid) return null;
+        return d;
+      } catch { return null; }
     })
     .filter(Boolean);
   const activeYear = years.find((y: any) => y.isActive || y.status === 'active') || years[0];
 
   const semesters = semRows
     .map((r) => {
-      try { return JSON.parse(r.data); } catch { return null; }
+      try {
+        const d = JSON.parse(r.data);
+        const dt = String(d?.tenantId || r.tenant_id || '').trim();
+        if (cleanTid && dt && dt !== cleanTid) return null;
+        return d;
+      } catch { return null; }
     })
     .filter(Boolean);
   const activeSem = semesters.find((s: any) => s.isActive || s.status === 'active') || semesters[0];
@@ -580,14 +597,17 @@ export async function computeAnnualPrecisionEffectiveJP(params: {
     }
   }
 
-  // 3. Determine teacher's scheduled dayIndex & JP per day for (subject, className)
+  // 3. Determine teacher's scheduled dayIndex & JP per day for (subject, className), scoped strictly to params.tenantId
   const [schedRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'schedules'`
+    `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'schedules' AND (tenant_id = ? OR tenant_id IS NULL)`,
+    [cleanTid]
   );
   const jpByDay = new Map<number, number>();
   for (const r of schedRows) {
     try {
       const s = JSON.parse(r.data);
+      const dt = String(s?.tenantId || r.tenant_id || '').trim();
+      if (cleanTid && dt && dt !== cleanTid) continue;
       if (s.teacherId === params.teacherId && s.subject === params.subject && s.className === params.className) {
         const dIdx = Number(s.dayIndex);
         if (dIdx >= 0 && dIdx <= 5) {
@@ -601,13 +621,16 @@ export async function computeAnnualPrecisionEffectiveJP(params: {
   if (jpByDay.size === 0) {
     source = 'teaching_load_fallback';
     const [currRows] = await pool.query<RowDataPacket[]>(
-      `SELECT doc_id, data FROM app_documents WHERE collection_path = 'curriculum_data'`
+      `SELECT doc_id, tenant_id, data FROM app_documents WHERE collection_path = 'curriculum_data' AND (tenant_id = ? OR tenant_id IS NULL)`,
+      [cleanTid]
     );
     let hoursPerWeek = 2;
     for (const r of currRows) {
       if (r.doc_id === 'academic_calendar') continue;
       try {
         const d = JSON.parse(r.data);
+        const dt = String(d?.tenantId || r.tenant_id || '').trim();
+        if (cleanTid && dt && dt !== cleanTid) continue;
         if (Array.isArray(d.teachingLoads)) {
           const match = d.teachingLoads.find(
             (l: any) => l.teacherId === params.teacherId && l.subject === params.subject && l.className === params.className

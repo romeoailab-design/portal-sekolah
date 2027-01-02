@@ -8,8 +8,16 @@ import { getSessionUser } from './auth';
 import {
   PRINCIPAL_SENSITIVE_COLLECTION_SET,
   isExplicitPrincipalOrPlatform,
+  hasPrincipalRole,
+  normalizeRoleList,
+  validatePrincipalRoleMutation,
 } from '../src/foundation/security/executiveRbac';
 import { getUploadsRootDir } from './storageApi';
+import {
+  collectNormalizedRolesFromDoc,
+  isPlatformRole,
+  resolveVerifiedCallerContext,
+} from './securityContext';
 
 /**
  * Corporate-Grade Tenant-Scoped Backup, Restore & Archive API
@@ -206,79 +214,34 @@ async function authorizeTenantAdmin(req: Request, rawTenantId: unknown): Promise
   const tenantData = JSON.parse(matchedTenantRow.data);
   const isPrimaryTenant = tenantRows.length === 1 || tenantRows[0].doc_id === tenantId;
 
-  // Load caller profile
-  const [userRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-    [session.uid]
-  );
-
-  let primaryRole = '';
-  let additionalRoles: string[] = [];
-  let userTenantId = '';
-  let actorName = session.displayName || session.email;
-
-  if (userRows.length > 0) {
-    try {
-      const profile = JSON.parse(userRows[0].data);
-      primaryRole = String(profile.role || '');
-      additionalRoles = Array.isArray(profile.additionalRoles) ? profile.additionalRoles.map(String) : [];
-      userTenantId = String(profile.tenantId || '');
-      actorName = profile.name || profile.displayName || actorName;
-    } catch {
-      // ignore malformed JSON
-    }
+  const ctx = await resolveVerifiedCallerContext(session, {
+    poolOrConn: pool,
+    requestedTenantId: tenantId,
+    requireTenant: true,
+  });
+  if (!ctx.ok) {
+    return {
+      ok: false,
+      status: ctx.status || 403,
+      error: ctx.error || 'Akses ditolak.',
+    };
   }
 
-  const allProfileRoles = new Set([primaryRole, ...additionalRoles].filter(Boolean));
-  const isPlatformStaff =
-    allProfileRoles.has('platform_admin') || allProfileRoles.has('platform_engineer');
-
-  if (isPlatformStaff) {
+  if (ctx.isPlatformStaff) {
     return {
       ok: true,
       actorUid: session.uid,
       actorEmail: session.email,
-      actorName,
+      actorName: ctx.displayName,
       isPlatformStaff: true,
-      isPrincipal: isExplicitPrincipalOrPlatform(allProfileRoles),
+      isPrincipal: isExplicitPrincipalOrPlatform(ctx.roles),
       schoolName: tenantData.name || tenantId,
       isPrimaryTenant,
     };
   }
 
-  // Check tenant membership for non-platform Admin Sekolah
-  const [membershipRows] = await pool.query<RowDataPacket[]>(
-    `SELECT data FROM app_documents WHERE collection_path = 'tenant_memberships' AND (tenant_id = ? OR tenant_id IS NULL)`,
-    [tenantId]
-  );
-
-  let isTenantSuperAdmin = false;
-  for (const row of membershipRows) {
-    try {
-      const m = JSON.parse(row.data);
-      const matchesUser = m.userId === session.uid || m.email === session.email;
-      const matchesTenant = m.tenantId === tenantId;
-      if (matchesUser && matchesTenant && m.status !== 'suspended' && m.status !== 'disabled') {
-        const mRoles = new Set([
-          String(m.role || ''),
-          ...(Array.isArray(m.additionalRoles) ? m.additionalRoles.map(String) : []),
-        ]);
-        if (mRoles.has('super_admin') || allProfileRoles.has('super_admin')) {
-          isTenantSuperAdmin = true;
-          break;
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  // Fallback for primary tenant super_admin whose profile directly references tenantId
-  if (!isTenantSuperAdmin && allProfileRoles.has('super_admin') && (userTenantId === tenantId || (!userTenantId && isPrimaryTenant))) {
-    isTenantSuperAdmin = true;
-  }
-
-  if (!isTenantSuperAdmin) {
+  // Strictly require tenant-scoped super_admin / school_admin for backup administration
+  if (!ctx.isSuperAdmin) {
     return {
       ok: false,
       status: 403,
@@ -290,9 +253,9 @@ async function authorizeTenantAdmin(req: Request, rawTenantId: unknown): Promise
     ok: true,
     actorUid: session.uid,
     actorEmail: session.email,
-    actorName,
+    actorName: ctx.displayName,
     isPlatformStaff: false,
-    isPrincipal: isExplicitPrincipalOrPlatform(allProfileRoles),
+    isPrincipal: ctx.isPrincipal,
     schoolName: tenantData.name || tenantId,
     isPrimaryTenant,
   };
@@ -492,18 +455,36 @@ async function writeTenantAuditLog(params: {
   }
 }
 
-function sanitizeDocForRestore(colKey: string, docData: Record<string, any>, tenantId: string): Record<string, any> {
+function sanitizeDocForRestore(
+  colKey: string,
+  docData: Record<string, any>,
+  tenantId: string,
+  options?: { allowPrincipalGrant?: boolean }
+): Record<string, any> {
   const clean: Record<string, any> = { ...docData };
 
-  // Strip any accidental platform roles to prevent privilege escalation
+  // Strip ALL platform roles (case-insensitive) from role, additionalRoles, roles, and isPlatformAdmin
   if (colKey === 'users' || colKey === 'user_roles' || colKey === 'tenant_memberships') {
-    if (PLATFORM_ROLES.has(String(clean.role || ''))) {
+    delete clean.isPlatformAdmin;
+    if (isPlatformRole(clean.role)) {
       clean.role = 'teacher';
     }
     if (Array.isArray(clean.additionalRoles)) {
-      clean.additionalRoles = clean.additionalRoles.filter(
-        (r: any) => !PLATFORM_ROLES.has(String(r))
-      );
+      clean.additionalRoles = clean.additionalRoles.filter((r: any) => !isPlatformRole(r));
+    }
+    if (Array.isArray(clean.roles)) {
+      clean.roles = clean.roles.filter((r: any) => !isPlatformRole(r));
+    }
+    if (options?.allowPrincipalGrant === false) {
+      if (hasPrincipalRole([String(clean.role || '')])) {
+        clean.role = 'teacher';
+      }
+      if (Array.isArray(clean.additionalRoles)) {
+        clean.additionalRoles = clean.additionalRoles.filter((r: any) => !hasPrincipalRole([String(r || '')]));
+      }
+      if (Array.isArray(clean.roles)) {
+        clean.roles = clean.roles.filter((r: any) => !hasPrincipalRole([String(r || '')]));
+      }
     }
   }
 
@@ -824,18 +805,80 @@ export function createBackupRouter(): Router {
               targetDocId = tenantId;
             }
 
-            const sanitized = sanitizeDocForRestore(colKey, rest, tenantId);
+            // Lock and inspect existing row to prevent cross-tenant overwrite or platform/principal hijacking
+            const [existingRows] = await conn.query<RowDataPacket[]>(
+              `SELECT tenant_id, data FROM app_documents WHERE collection_path = ? AND doc_id = ? LIMIT 1 FOR UPDATE`,
+              [colKey, targetDocId]
+            );
+            let existingObj: Record<string, any> | null = null;
+            if (existingRows.length > 0) {
+              const existingTenantId = String(existingRows[0].tenant_id || '').trim();
+              try {
+                existingObj = JSON.parse(existingRows[0].data);
+              } catch {
+                existingObj = null;
+              }
+              const effectiveExistingTenant = existingTenantId || String(existingObj?.tenantId || '').trim();
+              if (effectiveExistingTenant && effectiveExistingTenant !== tenantId) {
+                continue;
+              }
+              if (
+                !auth.isPlatformStaff &&
+                (colKey === 'users' || colKey === 'user_roles' || colKey === 'tenant_memberships')
+              ) {
+                const existingRoles = collectNormalizedRolesFromDoc(existingObj);
+                if (existingRoles.some((r) => isPlatformRole(r))) {
+                  continue;
+                }
+              }
+            }
+
+            const existingAlreadyPrincipal =
+              existingObj !== null && hasPrincipalRole(collectNormalizedRolesFromDoc(existingObj));
+            const allowPrincipalGrant = Boolean(auth.isPrincipal || existingAlreadyPrincipal);
+
+            const sanitized = sanitizeDocForRestore(colKey, rest, tenantId, {
+              allowPrincipalGrant,
+            });
+
+            if (colKey === 'users' || colKey === 'user_roles' || colKey === 'tenant_memberships') {
+              const targetUid = String(sanitized.userId || sanitized.uid || targetDocId);
+              const prevRoles = normalizeRoleList(
+                existingObj?.role,
+                existingObj?.additionalRoles,
+                existingObj?.roles
+              );
+              const nextRoles = normalizeRoleList(
+                sanitized.role,
+                sanitized.additionalRoles,
+                sanitized.roles
+              );
+              const ksCheck = validatePrincipalRoleMutation({
+                actorUid: auth.actorUid!,
+                actorRoles: auth.isPrincipal ? ['admin', 'super_admin'] : ['super_admin'],
+                targetUid,
+                prevTargetRoles: prevRoles,
+                nextTargetRoles: nextRoles,
+              });
+              if (!ksCheck.allowed) {
+                continue;
+              }
+            }
+
             const serialized = JSON.stringify(sanitized);
 
-            await conn.query(
-              `INSERT INTO app_documents (collection_path, doc_id, tenant_id, data, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON DUPLICATE KEY UPDATE
-                 tenant_id = VALUES(tenant_id),
-                 data = VALUES(data),
-                 updated_at = VALUES(updated_at)`,
-              [colKey, targetDocId, tenantId, serialized, now, now]
-            );
+            if (existingRows.length > 0) {
+              await conn.query(
+                `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = ? AND doc_id = ?`,
+                [serialized, now, colKey, targetDocId]
+              );
+            } else {
+              await conn.query(
+                `INSERT INTO app_documents (collection_path, doc_id, tenant_id, data, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [colKey, targetDocId, tenantId, serialized, now, now]
+              );
+            }
             totalRestored++;
           }
 

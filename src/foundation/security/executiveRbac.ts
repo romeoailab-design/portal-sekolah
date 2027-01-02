@@ -46,14 +46,21 @@ export const PRINCIPAL_SENSITIVE_COLLECTION_SET = new Set<string>(
 
 export function normalizeRoleList(
   primaryRole?: string | null,
-  additionalRoles?: readonly (string | null | undefined)[] | null
+  additionalRoles?: readonly (string | null | undefined)[] | null,
+  extraRoles?: readonly (string | null | undefined)[] | null
 ): string[] {
   const out = new Set<string>();
-  const p = String(primaryRole || '').trim();
+  const p = String(primaryRole || '').trim().toLowerCase();
   if (p) out.add(p);
   if (Array.isArray(additionalRoles)) {
     for (const r of additionalRoles) {
-      const s = String(r || '').trim();
+      const s = String(r || '').trim().toLowerCase();
+      if (s) out.add(s);
+    }
+  }
+  if (Array.isArray(extraRoles)) {
+    for (const r of extraRoles) {
+      const s = String(r || '').trim().toLowerCase();
       if (s) out.add(s);
     }
   }
@@ -66,7 +73,7 @@ export function normalizeRoleList(
  */
 export function hasPrincipalRole(roles: Iterable<string>): boolean {
   for (const r of roles) {
-    const clean = String(r || '').trim();
+    const clean = String(r || '').trim().toLowerCase();
     if (clean === 'admin' || clean === 'principal') return true;
   }
   return false;
@@ -172,13 +179,13 @@ export function validatePrincipalRoleMutation(params: {
   nextTargetRoles: Iterable<string>;
 }): PrincipalRoleMutationCheck {
   const actorSet = new Set(
-    Array.from(params.actorRoles, (r) => String(r || '').trim()).filter(Boolean)
+    Array.from(params.actorRoles, (r) => String(r || '').trim().toLowerCase()).filter(Boolean)
   );
   const prevSet = new Set(
-    Array.from(params.prevTargetRoles, (r) => String(r || '').trim()).filter(Boolean)
+    Array.from(params.prevTargetRoles, (r) => String(r || '').trim().toLowerCase()).filter(Boolean)
   );
   const nextSet = new Set(
-    Array.from(params.nextTargetRoles, (r) => String(r || '').trim()).filter(Boolean)
+    Array.from(params.nextTargetRoles, (r) => String(r || '').trim().toLowerCase()).filter(Boolean)
   );
 
   const prevHadPrincipal = hasPrincipalRole(prevSet);
@@ -186,7 +193,10 @@ export function validatePrincipalRoleMutation(params: {
   const principalGranted = !prevHadPrincipal && nextHasPrincipal;
   const principalRevoked = prevHadPrincipal && !nextHasPrincipal;
 
-  const isSelf = String(params.actorUid || '') === String(params.targetUid || '');
+  // Case-insensitive & trimmed comparison prevents MySQL utf8mb4_unicode_ci docId bypass
+  const normActorUid = String(params.actorUid || '').trim().toLowerCase();
+  const normTargetUid = String(params.targetUid || '').trim().toLowerCase();
+  const isSelf = normActorUid.length > 0 && normActorUid === normTargetUid;
   const actorAlreadyPrincipal = hasPrincipalRole(actorSet);
 
   // Enterprise Separation of Duties: nobody (neither super_admin nor platform staff)

@@ -4,6 +4,7 @@ import path from 'path';
 import multer from 'multer';
 import { RowDataPacket } from 'mysql2';
 import { getSessionUser } from './auth';
+import { resolveVerifiedCallerContext, sanitizeStrictTenantId } from './securityContext';
 import { getDbPool } from './db';
 
 const upload = multer({
@@ -58,43 +59,66 @@ const EDUCATOR_ROLES = new Set([
   'admission_staff',
 ]);
 
-async function resolveStorageUserRoles(uid: string): Promise<{
+async function resolveStorageUserRoles(
+  uid: string,
+  email = ''
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
+  isPlatformStaff: boolean;
   isPrivilegedStaff: boolean;
   isEducatorOrStaff: boolean;
+  authorizedTenantIds: Set<string>;
 }> {
   try {
-    const pool = getDbPool();
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1`,
-      [uid]
+    const ctx = await resolveVerifiedCallerContext(
+      { uid, email },
+      { requireTenant: false }
     );
-    const roles = new Set<string>();
-    if (rows.length > 0) {
-      const u = JSON.parse(rows[0].data);
-      if (u?.role) roles.add(String(u.role));
-      if (Array.isArray(u?.additionalRoles)) {
-        u.additionalRoles.forEach((r: any) => r && roles.add(String(r)));
-      }
-      if (u?.isPlatformAdmin === true) roles.add('platform_admin');
+    if (!ctx.ok) {
+      return {
+        ok: false,
+        status: ctx.status || 403,
+        error: ctx.error || 'Akun Anda sedang dinonaktifkan.',
+        isPlatformStaff: false,
+        isPrivilegedStaff: false,
+        isEducatorOrStaff: false,
+        authorizedTenantIds: new Set(),
+      };
     }
-    const isPrivilegedStaff = Array.from(roles).some((r) => STAFF_PRIVILEGED_ROLES.has(r));
-    const isEducatorOrStaff = Array.from(roles).some((r) => EDUCATOR_ROLES.has(r));
-    return { isPrivilegedStaff, isEducatorOrStaff };
+    const allRoles = ctx.allAuthorizedRoles;
+    const isPrivilegedStaff = Array.from(allRoles).some((r) => STAFF_PRIVILEGED_ROLES.has(r));
+    const isEducatorOrStaff = Array.from(allRoles).some((r) => EDUCATOR_ROLES.has(r));
+    return {
+      ok: true,
+      isPlatformStaff: ctx.isPlatformStaff,
+      isPrivilegedStaff,
+      isEducatorOrStaff,
+      authorizedTenantIds: ctx.authorizedTenantIds,
+    };
   } catch {
-    return { isPrivilegedStaff: false, isEducatorOrStaff: false };
+    return {
+      ok: true,
+      isPlatformStaff: false,
+      isPrivilegedStaff: false,
+      isEducatorOrStaff: false,
+      authorizedTenantIds: new Set(),
+    };
   }
 }
 
 /**
  * Pure allowlist validator for uploaded file extensions.
  * Blocks executable/script files (.js, .php, .sh, .exe, .svg, etc.) and restricts .html
- * strictly to Educator/Staff archival documents (e.g. RPP/LKPD HTML archives).
+ * strictly to Educator/Staff archival documents (never index.html/index.htm).
  */
 export function isUploadExtensionAllowed(
   rawFilenameOrPath: string,
   isEducatorOrStaff: boolean,
   relPath = ''
 ): { ok: boolean; ext: string; error?: string } {
+  const baseName = path.basename(String(relPath || rawFilenameOrPath || '')).toLowerCase();
   const ext = path.extname(String(rawFilenameOrPath || '')).toLowerCase();
   if (!ext) {
     return {
@@ -107,6 +131,13 @@ export function isUploadExtensionAllowed(
     return { ok: true, ext };
   }
   if (EDUCATOR_HTML_EXTENSIONS.has(ext)) {
+    if (baseName === 'index.html' || baseName === 'index.htm') {
+      return {
+        ok: false,
+        ext,
+        error: 'Nama berkas index.html / index.htm tidak diizinkan demi keamanan server.',
+      };
+    }
     const normPath = String(relPath || rawFilenameOrPath).replace(/\\/g, '/').toLowerCase();
     const allowedHtmlFolder =
       normPath.startsWith('teacher-docs/') ||
@@ -129,18 +160,32 @@ export function isUploadExtensionAllowed(
 }
 
 /**
- * Pure ownership guard for file deletion (prevents IDOR deletion of another user's or school's files).
+ * Pure ownership & tenant-isolation guard for file deletion and overwrite protection.
  */
 export function canUserDeleteStoragePath(
   safeRelPath: string,
   uid: string,
-  isPrivilegedStaff: boolean
+  isPrivilegedStaff: boolean,
+  options?: { isPlatformStaff?: boolean; authorizedTenantIds?: Set<string> }
 ): boolean {
-  if (isPrivilegedStaff) return true;
   if (!uid || !safeRelPath) return false;
+  if (options?.isPlatformStaff) return true;
   const cleanUid = uid.replace(/[^a-zA-Z0-9._\-]/g, '_');
   const segments = safeRelPath.split('/').filter(Boolean);
-  return segments.includes(cleanUid);
+  if (segments.includes(cleanUid)) return true;
+
+  if (isPrivilegedStaff) {
+    const authTenants = options?.authorizedTenantIds;
+    if (authTenants && authTenants.size > 0) {
+      for (const tid of authTenants) {
+        const cleanTid = sanitizeStrictTenantId(tid);
+        if (cleanTid && segments.includes(cleanTid)) return true;
+      }
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function getUploadsRootDir(): string {
@@ -185,14 +230,38 @@ export function createStorageRouter(): Router {
       const requestedPath = String(req.body?.path || `${Date.now()}_${file.originalname || 'file'}`);
       const safeRelPath = sanitizeRelativeStoragePath(requestedPath);
 
-      const { isEducatorOrStaff } = await resolveStorageUserRoles(user.uid);
+      const roleCtx = await resolveStorageUserRoles(user.uid, user.email);
+      if (!roleCtx.ok) {
+        return res.status(roleCtx.status || 403).json({ success: false, error: roleCtx.error });
+      }
       const extCheck = isUploadExtensionAllowed(
         path.extname(safeRelPath) ? safeRelPath : file.originalname || '',
-        isEducatorOrStaff,
+        roleCtx.isEducatorOrStaff,
         safeRelPath
       );
       if (!extCheck.ok) {
         return res.status(400).json({ success: false, error: extCheck.error });
+      }
+
+      if (!roleCtx.isPlatformStaff) {
+        const segs = safeRelPath.split('/').filter(Boolean);
+        const TENANT_PREFIXED_FOLDERS = new Set([
+          'ppdb',
+          'lms-books',
+          'incoming-letters',
+          'legal-vault',
+          'tenants',
+          'school-branding',
+        ]);
+        if (segs.length >= 2 && TENANT_PREFIXED_FOLDERS.has(segs[0].toLowerCase())) {
+          const pathTenant = sanitizeStrictTenantId(segs[1]);
+          if (pathTenant && roleCtx.authorizedTenantIds.size > 0 && !roleCtx.authorizedTenantIds.has(pathTenant)) {
+            return res.status(403).json({
+              success: false,
+              error: 'Akses ditolak (Isolasi Sekolah): Tidak diizinkan mengunggah berkas ke direktori sekolah lain.',
+            });
+          }
+        }
       }
 
       const rootDir = getUploadsRootDir();
@@ -200,6 +269,19 @@ export function createStorageRouter(): Router {
 
       if (targetFullPath !== rootDir && !targetFullPath.startsWith(rootDir + path.sep)) {
         return res.status(400).json({ success: false, error: 'Path penyimpanan tidak diizinkan.' });
+      }
+
+      if (
+        fs.existsSync(targetFullPath) &&
+        !canUserDeleteStoragePath(safeRelPath, user.uid, roleCtx.isPrivilegedStaff, {
+          isPlatformStaff: roleCtx.isPlatformStaff,
+          authorizedTenantIds: roleCtx.authorizedTenantIds,
+        })
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Akses ditolak (RBAC): Anda tidak berwenang menimpa berkas yang sudah ada milik pengguna/sekolah lain.',
+        });
       }
 
       fs.mkdirSync(path.dirname(targetFullPath), { recursive: true });
@@ -222,12 +304,20 @@ export function createStorageRouter(): Router {
 
       const requestedPath = String(req.body?.path || '');
       const safeRelPath = sanitizeRelativeStoragePath(requestedPath);
-      const { isPrivilegedStaff } = await resolveStorageUserRoles(user.uid);
+      const roleCtx = await resolveStorageUserRoles(user.uid, user.email);
+      if (!roleCtx.ok) {
+        return res.status(roleCtx.status || 403).json({ success: false, error: roleCtx.error });
+      }
 
-      if (!canUserDeleteStoragePath(safeRelPath, user.uid, isPrivilegedStaff)) {
+      if (
+        !canUserDeleteStoragePath(safeRelPath, user.uid, roleCtx.isPrivilegedStaff, {
+          isPlatformStaff: roleCtx.isPlatformStaff,
+          authorizedTenantIds: roleCtx.authorizedTenantIds,
+        })
+      ) {
         return res.status(403).json({
           success: false,
-          error: 'Akses ditolak (RBAC): Anda hanya dapat menghapus berkas milik akun Anda sendiri.',
+          error: 'Akses ditolak (RBAC): Anda hanya dapat menghapus berkas milik akun atau sekolah Anda sendiri.',
         });
       }
 

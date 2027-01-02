@@ -404,13 +404,39 @@ class MainActivity : AppCompatActivity() {
         showLauncherScreen(allowCancel = activeSchoolUrl.isNotEmpty())
     }
 
+    private fun sanitizeSpaDeepLinkPath(rawPath: String, fallback: String = "/app"): String {
+        val cleaned = rawPath.trim()
+        if (
+            cleaned.isEmpty() ||
+            !cleaned.startsWith("/") ||
+            cleaned.startsWith("//") ||
+            cleaned.contains("\\") ||
+            cleaned.any { it.code < 0x20 || it.code == 0x7f } ||
+            cleaned.startsWith("/api/", ignoreCase = true) ||
+            cleaned.startsWith("/uploads/", ignoreCase = true)
+        ) {
+            return fallback
+        }
+        val allowedPrefixes = listOf("/app", "/ujian", "/ppdb", "/login", "/s/")
+        val ok = allowedPrefixes.any { prefix ->
+            cleaned == prefix ||
+                cleaned.startsWith("$prefix/") ||
+                cleaned.startsWith("$prefix?") ||
+                cleaned.startsWith("$prefix#") ||
+                (prefix == "/s/" && cleaned.startsWith("/s/"))
+        }
+        return if (ok) cleaned.take(240) else fallback
+    }
+
     private fun handleIncomingIntent(incoming: Intent?): Boolean {
         val notifDeepLink = incoming?.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK)?.trim().orEmpty()
         if (notifDeepLink.isNotEmpty()) {
+            // Never allow notification deep links to escape an active CBT Exambro exam session
+            if (isExambroActive) return true
             val savedOrigin = SchoolStorage.extractOrigin(activeSchoolUrl)
                 ?: SchoolStorage.extractOrigin(schoolStorage.getSavedSchoolUrl())
             if (!savedOrigin.isNullOrEmpty()) {
-                val safePath = if (notifDeepLink.startsWith("/")) notifDeepLink else "/app"
+                val safePath = sanitizeSpaDeepLinkPath(notifDeepLink, "/app")
                 if (activeSchoolUrl.isEmpty()) {
                     activeSchoolUrl = savedOrigin
                     activeSchoolHost = Uri.parse(savedOrigin).host?.lowercase().orEmpty()
@@ -426,12 +452,28 @@ class MainActivity : AppCompatActivity() {
 
         when (data.host?.lowercase()) {
             "auth-callback" -> {
+                // Never allow external auth callbacks while CBT Exambro kiosk mode is active
+                if (isExambroActive) return true
                 val code = data.getQueryParameter("code")?.trim().orEmpty()
                 val originParam = data.getQueryParameter("origin")?.trim().orEmpty()
-                val nextParam = data.getQueryParameter("next")?.trim().orEmpty().ifEmpty { "/login" }
-                val safeOrigin = SchoolStorage.extractOrigin(originParam)
-                    ?: SchoolStorage.extractOrigin(activeSchoolUrl)
+                val nextParam = sanitizeSpaDeepLinkPath(
+                    data.getQueryParameter("next")?.trim().orEmpty(),
+                    "/login"
+                )
+                val configuredOrigin = SchoolStorage.extractOrigin(activeSchoolUrl)
                     ?: SchoolStorage.extractOrigin(schoolStorage.getSavedSchoolUrl())
+                val requestedOrigin = SchoolStorage.extractOrigin(originParam)
+
+                // Always lock auth-callback to the already-configured school origin (never trust arbitrary attacker origin)
+                val safeOrigin = if (!configuredOrigin.isNullOrEmpty()) {
+                    if (requestedOrigin != null && !requestedOrigin.equals(configuredOrigin, ignoreCase = true)) {
+                        Toast.makeText(this, "Callback login ditolak: domain tidak cocok dengan sekolah aktif.", Toast.LENGTH_LONG).show()
+                        return true
+                    }
+                    configuredOrigin
+                } else {
+                    requestedOrigin
+                }
 
                 if (code.isNotEmpty() && !safeOrigin.isNullOrEmpty()) {
                     if (activeSchoolUrl.isEmpty()) {
@@ -448,11 +490,29 @@ class MainActivity : AppCompatActivity() {
             "open" -> {
                 if (isExambroActive) return true
                 val targetUrl = data.getQueryParameter("url")?.trim().orEmpty()
-                val saved = schoolStorage.saveSchoolUrl(targetUrl)
-                if (saved != null) {
-                    openSchoolUrl(saved)
+                val normalized = SchoolStorage.normalizeSchoolUrl(targetUrl) ?: return true
+                val configuredOrigin = SchoolStorage.extractOrigin(activeSchoolUrl)
+                    ?: SchoolStorage.extractOrigin(schoolStorage.getSavedSchoolUrl())
+                val targetOrigin = SchoolStorage.extractOrigin(normalized) ?: return true
+
+                // Open seamlessly only if it matches the already-configured school origin; otherwise require explicit user confirmation
+                if (!configuredOrigin.isNullOrEmpty() && targetOrigin.equals(configuredOrigin, ignoreCase = true)) {
+                    openSchoolUrl(normalized)
                     return true
                 }
+
+                AlertDialog.Builder(this)
+                    .setTitle("Buka Portal Sekolah?")
+                    .setMessage("Tautan eksternal ingin membuka alamat portal berikut:\n\n$normalized\n\nPastikan alamat ini benar milik sekolah Anda sebelum melanjutkan.")
+                    .setPositiveButton("Buka & Simpan") { _, _ ->
+                        val saved = schoolStorage.saveSchoolUrl(normalized)
+                        if (saved != null) {
+                            openSchoolUrl(saved)
+                        }
+                    }
+                    .setNegativeButton("Batal", null)
+                    .show()
+                return true
             }
         }
         return false

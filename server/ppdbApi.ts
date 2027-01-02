@@ -29,6 +29,12 @@ import {
   buildWithdrawalPlan,
   canSafelyDeleteUserAccount,
 } from '../src/domains/admission/ppdbLifecycleUtils';
+import {
+  collectNormalizedRolesFromDoc,
+  isAccountDisabledStatus,
+  isMembershipActiveStatus,
+  isPlatformRole,
+} from './securityContext';
 
 const MAX_PPDB_FILE_BYTES = 5 * 1024 * 1024; // 5 MB strict limit for KK & KTP
 
@@ -280,45 +286,62 @@ export function evaluatePpdbCallerAccess(input: {
 
   const emailLower = String(input.userEmail || '').toLowerCase().trim();
   const u = input.userDoc;
-  if (u) {
-    const uStatus = String(u.status || 'ACTIVE').toUpperCase();
-    const uRoles = [
-      u.role,
-      ...(Array.isArray(u.additionalRoles) ? u.additionalRoles : []),
-    ].map((r) => String(r || ''));
+  // 1. Immediately deny if user account profile is suspended/blocked/disabled/revoked
+  if (u && isAccountDisabledStatus(u.status)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Akses ditolak: Akun Anda sedang dinonaktifkan.',
+    };
+  }
 
-    if (uStatus !== 'SUSPENDED' && uStatus !== 'BLOCKED') {
-      if (uRoles.some((r) => PLATFORM_STAFF_ROLES.has(r))) {
-        return { ok: true };
-      }
-      if (
-        sanitizeTenantId(u.tenantId) === targetTenant &&
-        uRoles.some((r) => PPDB_STAFF_ROLES.has(r))
-      ) {
-        return { ok: true };
-      }
+  // 2. Check memberships first so an explicitly suspended/revoked membership for targetTenant overrides profile fallback
+  let hasActiveMembershipGrant = false;
+  let hasDisabledMembershipInTarget = false;
+  for (const m of input.memberships || []) {
+    const memUid = String(m.userId || '').trim();
+    const isCaller =
+      (memUid.length > 0 && memUid === input.userUid) ||
+      (memUid.length === 0 && emailLower && String(m.email || '').toLowerCase().trim() === emailLower);
+    if (!isCaller) continue;
+
+    const mTenant = sanitizeTenantId(m.tenantId);
+    if (!isMembershipActiveStatus(m.status)) {
+      if (mTenant === targetTenant) hasDisabledMembershipInTarget = true;
+      continue;
+    }
+
+    const mRoles = collectNormalizedRolesFromDoc(m);
+    if (mRoles.some((r) => PLATFORM_STAFF_ROLES.has(r))) {
+      hasActiveMembershipGrant = true;
+      break;
+    }
+    if (mTenant === targetTenant && mRoles.some((r) => PPDB_STAFF_ROLES.has(r))) {
+      hasActiveMembershipGrant = true;
+      break;
     }
   }
 
-  for (const m of input.memberships || []) {
-    const isCaller =
-      String(m.userId || '') === input.userUid ||
-      (emailLower && String(m.email || '').toLowerCase().trim() === emailLower);
-    if (!isCaller) continue;
+  if (hasDisabledMembershipInTarget && !hasActiveMembershipGrant) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Akses ditolak: Keanggotaan Anda pada sekolah ini sedang dinonaktifkan.',
+    };
+  }
 
-    if (String(m.status || '').toUpperCase() !== 'ACTIVE') continue;
+  if (hasActiveMembershipGrant) {
+    return { ok: true };
+  }
 
-    const mRoles = [
-      m.role,
-      ...(Array.isArray(m.roles) ? m.roles : []),
-    ].map((r) => String(r || ''));
-
-    if (mRoles.some((r) => PLATFORM_STAFF_ROLES.has(r))) {
+  if (u) {
+    const uRoles = collectNormalizedRolesFromDoc(u);
+    if (uRoles.some((r) => PLATFORM_STAFF_ROLES.has(r))) {
       return { ok: true };
     }
     if (
-      sanitizeTenantId(m.tenantId) === targetTenant &&
-      mRoles.some((r) => PPDB_STAFF_ROLES.has(r))
+      sanitizeTenantId(u.tenantId) === targetTenant &&
+      uRoles.some((r) => PPDB_STAFF_ROLES.has(r))
     ) {
       return { ok: true };
     }
@@ -666,7 +689,7 @@ export function createPpdbRouter(): Router {
    */
   router.post('/register', async (req: Request, res: Response) => {
     try {
-      if (isRateLimited(req.ip || '', 'ppdb_register', 12, 15 * 60 * 1000)) {
+      if (isRateLimited(req.ip || '', 'ppdb_register', 5, 15 * 60 * 1000)) {
         return res.status(429).json({ success: false, error: 'Terlalu banyak percobaan pendaftaran. Silakan tunggu beberapa menit.' });
       }
 
@@ -776,9 +799,20 @@ export function createPpdbRouter(): Router {
         [auditId, tenantId, JSON.stringify(auditDoc), now, now]
       );
 
-      // Non-blocking WhatsApp notifications (1: Student with unique RegNo + status link, 2: All active admission_staff + optional hotline)
+      // Non-blocking WhatsApp notifications with anti-abuse relay/fan-out protection:
+      // - Max 2 student WA messages per target phone per 15 min
+      // - Max 25 public PPDB WA bursts per tenant per 15 min
+      // - Max 5 committee targets per public registration fan-out
       const schoolName = check.schoolName || tenantId;
       const studentWaTarget = normalizeWaPhoneToIntl(phoneRaw);
+      const allowStudentWa =
+        Boolean(studentWaTarget) &&
+        !isRateLimited(studentWaTarget, `ppdb_wa_phone:${tenantId}`, 2, 15 * 60 * 1000) &&
+        !isRateLimited(tenantId, 'ppdb_wa_tenant_burst', 25, 15 * 60 * 1000);
+      const cappedCommitteeTargets = tenantCtx.committeeWaTargets.slice(0, 5);
+      const allowCommitteeWa =
+        cappedCommitteeTargets.length > 0 &&
+        !isRateLimited(tenantId, 'ppdb_wa_committee_burst', 25, 15 * 60 * 1000);
 
       const studentMsg = formatPpdbStudentRegistrationWa({
         schoolName,
@@ -798,12 +832,14 @@ export function createPpdbRouter(): Router {
       });
 
       const [studentWaRes, committeeDispatchRes] = await Promise.allSettled([
-        studentWaTarget
+        allowStudentWa
           ? sendTenantWhatsAppSystem(tenantId, studentWaTarget, studentMsg)
-          : Promise.resolve({ ok: false, code: 'WA_TARGET_REQUIRED' }),
-        dispatchCommitteeWaNotifications(tenantCtx.committeeWaTargets, (target) =>
-          sendTenantWhatsAppSystem(tenantId, target, committeeMsg)
-        ),
+          : Promise.resolve({ ok: false, code: 'WA_RATE_LIMITED' }),
+        allowCommitteeWa
+          ? dispatchCommitteeWaNotifications(cappedCommitteeTargets, (target) =>
+              sendTenantWhatsAppSystem(tenantId, target, committeeMsg)
+            )
+          : Promise.resolve({ attemptedCount: 0, sentCount: 0, anySent: false }),
       ]);
 
       const studentWaSent = studentWaRes.status === 'fulfilled' && Boolean(studentWaRes.value?.ok);
@@ -1354,11 +1390,36 @@ export function createPpdbRouter(): Router {
 
         if (candidateUserId) {
           const [uRows] = await conn.query<RowDataPacket[]>(
-            `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1 FOR UPDATE`,
+            `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1 FOR UPDATE`,
             [candidateUserId]
           );
           if (uRows.length > 0) {
-            existingUser = JSON.parse(uRows[0].data);
+            const parsedUser = JSON.parse(uRows[0].data);
+            const uTenant = sanitizeTenantId(parsedUser?.tenantId || uRows[0].tenant_id || '');
+            const uRoles = collectNormalizedRolesFromDoc(parsedUser);
+            const hasPrivilegedOrNonApplicantRole = uRoles.some(
+              (r) => r !== 'applicant' && r !== 'student'
+            );
+            const isSameTenantApplicant =
+              (!uTenant || uTenant === tenantId) &&
+              !hasPrivilegedOrNonApplicantRole &&
+              parsedUser?.isPlatformAdmin !== true;
+            if (isSameTenantApplicant) {
+              existingUser = parsedUser;
+            } else {
+              // Never overwrite cross-tenant or staff/privileged user accounts; force fresh ppdb_stu_* UID
+              applicant.createdBy = 'public_ppdb';
+              if (applicant.convertedStudentUid === candidateUserId) {
+                await conn.rollback();
+                results.push({
+                  applicantId,
+                  fullName: applicant.fullName,
+                  ok: false,
+                  error: 'UID target milik akun lain/berhak istimewa; konversi dibatalkan demi keamanan.',
+                });
+                continue;
+              }
+            }
           }
         }
 
@@ -1387,11 +1448,38 @@ export function createPpdbRouter(): Router {
           now,
         });
 
-        // 1. Upsert users doc (active student)
+        // Strip any residual privileged fields defensively before persisting
+        delete (built.userDoc as any).isPlatformAdmin;
+        delete (built.userDoc as any).roles;
+        if (Array.isArray((built.userDoc as any).additionalRoles)) {
+          (built.userDoc as any).additionalRoles = [];
+        }
+
+        // Verify neither target user doc nor academic profile belongs to another tenant
+        const [conflictUserRows] = await conn.query<RowDataPacket[]>(
+          `SELECT tenant_id FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1 FOR UPDATE`,
+          [built.studentUid]
+        );
+        if (
+          conflictUserRows.length > 0 &&
+          conflictUserRows[0].tenant_id &&
+          sanitizeTenantId(conflictUserRows[0].tenant_id) !== tenantId
+        ) {
+          await conn.rollback();
+          results.push({
+            applicantId,
+            fullName: applicant.fullName,
+            ok: false,
+            error: 'Konflik kepemilikan akun lintas sekolah; konversi ditolak.',
+          });
+          continue;
+        }
+
+        // 1. Upsert users doc (active student, scoped strictly to tenantId)
         await conn.query(
           `INSERT INTO app_documents (collection_path, doc_id, tenant_id, data, created_at, updated_at)
            VALUES ('users', ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE tenant_id = VALUES(tenant_id), data = VALUES(data), updated_at = VALUES(updated_at)`,
+           ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)`,
           [built.studentUid, tenantId, JSON.stringify(built.userDoc), built.userDoc.createdAt || now, now]
         );
 
@@ -1399,7 +1487,7 @@ export function createPpdbRouter(): Router {
         await conn.query(
           `INSERT INTO app_documents (collection_path, doc_id, tenant_id, data, created_at, updated_at)
            VALUES ('tenant_memberships', ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE tenant_id = VALUES(tenant_id), data = VALUES(data), updated_at = VALUES(updated_at)`,
+           ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)`,
           [built.membershipDocId, tenantId, JSON.stringify(built.membershipDoc), now, now]
         );
 
@@ -1407,7 +1495,7 @@ export function createPpdbRouter(): Router {
         await conn.query(
           `INSERT INTO app_documents (collection_path, doc_id, tenant_id, data, created_at, updated_at)
            VALUES ('student_academic_profiles', ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE tenant_id = VALUES(tenant_id), data = VALUES(data), updated_at = VALUES(updated_at)`,
+           ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)`,
           [built.academicProfileDocId, tenantId, JSON.stringify(built.academicProfileDoc), now, now]
         );
 
@@ -1518,11 +1606,18 @@ export function createPpdbRouter(): Router {
       let existingUser: Record<string, any> | null = null;
       if (candidateStudentUid) {
         const [uRows] = await conn.query<RowDataPacket[]>(
-          `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1 FOR UPDATE`,
-          [candidateStudentUid]
+          `SELECT tenant_id, data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE`,
+          [candidateStudentUid, tenantId]
         );
         if (uRows.length > 0) {
-          existingUser = JSON.parse(uRows[0].data);
+          const parsedU = JSON.parse(uRows[0].data);
+          const uRoles = collectNormalizedRolesFromDoc(parsedU);
+          const isSafeTarget =
+            !uRoles.some((r) => isPlatformRole(r) || (r !== 'student' && r !== 'applicant')) &&
+            canSafelyDeleteUserAccount(parsedU);
+          if (isSafeTarget) {
+            existingUser = parsedU;
+          }
         }
       }
 
@@ -1543,30 +1638,30 @@ export function createPpdbRouter(): Router {
         [JSON.stringify(plan.applicantPatch), now, applicantId, tenantId]
       );
 
-      // 2. Rollback student data if previously converted
-      if (plan.targetStudentUid) {
+      // 2. Rollback student data ONLY when verified same-tenant non-privileged student account
+      if (plan.targetStudentUid && existingUser) {
         if (plan.studentAction === 'delete') {
           await conn.query(
-            `DELETE FROM app_documents WHERE collection_path = 'users' AND doc_id = ?`,
-            [plan.targetStudentUid]
+            `DELETE FROM app_documents WHERE collection_path = 'users' AND doc_id = ? AND tenant_id = ?`,
+            [plan.targetStudentUid, tenantId]
           );
           await conn.query(
             `DELETE FROM app_documents WHERE collection_path = 'tenant_memberships' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
             [tenantId, `mem_${tenantId}_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
           );
           await conn.query(
-            `DELETE FROM app_documents WHERE collection_path = 'student_academic_profiles' AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
-            [`sap_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
+            `DELETE FROM app_documents WHERE collection_path = 'student_academic_profiles' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
+            [tenantId, `sap_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
           );
         } else if (plan.studentAction === 'deactivate' && plan.deactivatedUserPatch) {
           await conn.query(
-            `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'users' AND doc_id = ?`,
-            [JSON.stringify(plan.deactivatedUserPatch), now, plan.targetStudentUid]
+            `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'users' AND doc_id = ? AND tenant_id = ?`,
+            [JSON.stringify(plan.deactivatedUserPatch), now, plan.targetStudentUid, tenantId]
           );
-          // Mark academic profile withdrawn
+          // Mark academic profile withdrawn (scoped to tenantId)
           const [profRows] = await conn.query<RowDataPacket[]>(
-            `SELECT doc_id, data FROM app_documents WHERE collection_path = 'student_academic_profiles' AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
-            [`sap_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
+            `SELECT doc_id, data FROM app_documents WHERE collection_path = 'student_academic_profiles' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
+            [tenantId, `sap_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
           );
           for (const pr of profRows) {
             try {
@@ -1575,14 +1670,14 @@ export function createPpdbRouter(): Router {
               delete pObj.className;
               pObj.updatedAt = now;
               await conn.query(
-                `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'student_academic_profiles' AND doc_id = ?`,
-                [JSON.stringify(pObj), now, pr.doc_id]
+                `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'student_academic_profiles' AND doc_id = ? AND tenant_id = ?`,
+                [JSON.stringify(pObj), now, pr.doc_id, tenantId]
               );
             } catch {
               // ignore
             }
           }
-          // Disable tenant membership
+          // Disable tenant membership (scoped to tenantId)
           const [memRows] = await conn.query<RowDataPacket[]>(
             `SELECT doc_id, data FROM app_documents WHERE collection_path = 'tenant_memberships' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
             [tenantId, `mem_${tenantId}_${plan.targetStudentUid}`.slice(0, 190), plan.targetStudentUid]
@@ -1593,8 +1688,8 @@ export function createPpdbRouter(): Router {
               mObj.status = 'disabled';
               mObj.updatedAt = now;
               await conn.query(
-                `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'tenant_memberships' AND doc_id = ?`,
-                [JSON.stringify(mObj), now, mr.doc_id]
+                `UPDATE app_documents SET data = ?, updated_at = ? WHERE collection_path = 'tenant_memberships' AND doc_id = ? AND tenant_id = ?`,
+                [JSON.stringify(mObj), now, mr.doc_id, tenantId]
               );
             } catch {
               // ignore
@@ -1703,22 +1798,25 @@ export function createPpdbRouter(): Router {
       const applicant = JSON.parse(appRows[0].data);
       const targetStudentUid = String(applicant.convertedStudentUid || '').trim();
 
-      // If applicant was converted, clean up pure PPDB student account safely
+      // If applicant was converted, clean up pure same-tenant PPDB student account safely
       if (targetStudentUid) {
         const [uRows] = await conn.query<RowDataPacket[]>(
-          `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? LIMIT 1 FOR UPDATE`,
-          [targetStudentUid]
+          `SELECT data FROM app_documents WHERE collection_path = 'users' AND doc_id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE`,
+          [targetStudentUid, tenantId]
         );
         const existingUser = uRows.length > 0 ? JSON.parse(uRows[0].data) : null;
-        if (!existingUser || canSafelyDeleteUserAccount(existingUser)) {
-          await conn.query(`DELETE FROM app_documents WHERE collection_path = 'users' AND doc_id = ?`, [targetStudentUid]);
+        if (existingUser && canSafelyDeleteUserAccount(existingUser)) {
+          await conn.query(
+            `DELETE FROM app_documents WHERE collection_path = 'users' AND doc_id = ? AND tenant_id = ?`,
+            [targetStudentUid, tenantId]
+          );
           await conn.query(
             `DELETE FROM app_documents WHERE collection_path = 'tenant_memberships' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
             [tenantId, `mem_${tenantId}_${targetStudentUid}`.slice(0, 190), targetStudentUid]
           );
           await conn.query(
-            `DELETE FROM app_documents WHERE collection_path = 'student_academic_profiles' AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
-            [`sap_${targetStudentUid}`.slice(0, 190), targetStudentUid]
+            `DELETE FROM app_documents WHERE collection_path = 'student_academic_profiles' AND tenant_id = ? AND (doc_id = ? OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.userId')) = ?)`,
+            [tenantId, `sap_${targetStudentUid}`.slice(0, 190), targetStudentUid]
           );
         }
       }
@@ -1747,13 +1845,16 @@ export function createPpdbRouter(): Router {
 
       await conn.commit();
 
-      // Best-effort cleanup of KK/KTP files on disk inside uploads/ppdb/<tenantId>/
+      // Best-effort cleanup of KK/KTP files on disk strictly inside uploads/ppdb/<tenantId>/
       const rootDir = getUploadsRootDir();
       const tenantUploadDir = path.resolve(rootDir, 'ppdb', tenantId);
+      const tenantUploadPrefix = tenantUploadDir.endsWith(path.sep)
+        ? tenantUploadDir
+        : `${tenantUploadDir}${path.sep}`;
       for (const relPath of filesToRemove) {
         try {
           const full = path.resolve(rootDir, relPath);
-          if (full.startsWith(tenantUploadDir) && fs.existsSync(full)) {
+          if (full.startsWith(tenantUploadPrefix) && fs.existsSync(full)) {
             fs.unlinkSync(full);
           }
         } catch {
